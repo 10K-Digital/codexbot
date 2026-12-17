@@ -69,6 +69,7 @@ test('L4: httpErrorResponse sanitizes internal and filesystem errors while prese
  assert.deepEqual(lib.httpErrorResponse(fsErr), {status: 500, error: 'Erro interno do servidor.'});
  assert.deepEqual(lib.httpErrorResponse(new TypeError('Cannot read properties of undefined')), {status: 500, error: 'Erro interno do servidor.'});
  assert.deepEqual(lib.httpErrorResponse(new Error(`Falha ao ler ${syntheticHomePath}`)), {status: 500, error: 'Erro interno do servidor.'});
+ assert.deepEqual(lib.httpErrorResponse(new Error(`Falha: '${syntheticHomePath}'`)), {status: 500, error: 'Erro interno do servidor.'});
  assert.deepEqual(lib.httpErrorResponse(new Error('Fila cheia.')), {status: 400, error: 'Fila cheia.'});
 });
 

@@ -341,9 +341,9 @@ const server=http.createServer(async(req,res)=>{
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
   const connectSources=["'self'",REMOTE?new URL(REMOTE).origin:null].filter(Boolean).join(' ');
-  const mainCSP=`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self'; connect-src ${connectSources}; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`;
+  const mainCSP=`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self'; connect-src ${connectSources}; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`;
   res.writeHead(200,{'Content-Type':mime+'; charset=utf-8','Content-Security-Policy':mainCSP});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));
- }catch(e){if(res.headersSent)res.destroy();else{const r=httpErrorResponse(e);send(r.status,{error:r.error});}}
+ }catch(e){if(res.headersSent)res.destroy();else{const r=httpErrorResponse(e);if(r.status===500)console.error(e);send(r.status,{error:r.error});}}
 });
 server.headersTimeout=15000;
 setInterval(()=>void push.tick([...pending.values()].filter(r=>!r.response),catalog.agents).catch(()=>{}),5000).unref();

@@ -37,7 +37,7 @@ export function httpErrorResponse(err){
   return {status:500,error:'Erro interno do servidor.'};
  }
  const msg=typeof err.message==='string'?err.message.trim():'';
- if(!msg||/(?:^|\s)(?:\/(?:Users|home|var|tmp|etc|private|opt|Applications|System|Library)\/|file:\/\/)/i.test(msg)){
+ if(!msg||/(?:^|[\s'"(:=])(?:\/(?:Users|home|var|tmp|etc|private|opt|Applications|System|Library)\/|file:\/\/)/i.test(msg)){
   return {status:500,error:'Erro interno do servidor.'};
  }
  return {status:400,error:msg};
