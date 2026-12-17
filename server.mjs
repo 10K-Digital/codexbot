@@ -133,7 +133,9 @@ async function connect(){if(ready)return;if(connectionPromise)return connectionP
   const env={...process.env};delete env.OPENAI_API_KEY;delete env.CODEX_API_KEY;
   const bundled='/Applications/ChatGPT.app/Contents/Resources/codex';
   child=spawn(process.env.EQUIPE_CODEX||(fs.existsSync(bundled)?bundled:'codex'),['app-server','--listen','stdio://'],{cwd:ROOT,env,stdio:['pipe','pipe','pipe']});
-  const log=fs.createWriteStream(path.join(DATA,'codex.log'),{flags:'a',mode:0o600});child.stderr.pipe(log);
+  const log=fs.createWriteStream(path.join(DATA,'codex.log'),{flags:'a',mode:0o600});log.on('error',()=>{});child.stderr.pipe(log);
+  // Writing to an executor that has just exited emits EPIPE on stdin; without a listener Node would terminate the server.
+  child.stdin.on('error',e=>{connectionError=e.message;});
   const executor=child;readline.createInterface({input:executor.stdout}).on('line',line=>{if(executor!==child)return;try{const x=JSON.parse(line);if(x.id!==undefined&&x.method)void handleRequest(x,executor).catch(e=>{connectionError=e.message;});else if(x.id!==undefined){const r=requests.get(x.id);if(r){clearTimeout(r.timer);requests.delete(x.id);x.error?r.reject(Error(x.error.message)):r.resolve(x.result);}}else handleEvent(x);}catch{}});
   child.on('error',e=>{connectionError=e.message;});
   child.on('exit',()=>{ready=false;voiceResetPromise=Promise.resolve(liveVoice.reset());threads.clear();threadAgent.clear();pending.clear();for(const r of requests.values()){clearTimeout(r.timer);r.reject(Error('Codex encerrou.'));}requests.clear();for(const j of running.values()){j.status='interrupted';j.finishedAt=timestamp();delete j.resumeQueued;j.error='Codex desconectou. Revise antes de repetir.';failureMemory.record(j,{terminal:true,event:'disconnect'});}for(const m of state.messages)if(m.streaming)m.streaming=false;running.clear();persist();});
@@ -337,8 +339,9 @@ const server=http.createServer(async(req,res)=>{
   const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
-  res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));
- }catch(e){send(400,{error:e.message});}
+  const asset=fs.readFileSync(path.join(ROOT,'dist',files[url.pathname]));
+  res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(asset);
+ }catch(e){if(!res.headersSent)send(400,{error:e.message});else res.destroy();}
 });
 setInterval(()=>void push.tick([...pending.values()].filter(r=>!r.response),catalog.agents).catch(()=>{}),5000).unref();
 setInterval(()=>{if(!recovery.busy)routines.tick();},15000).unref();

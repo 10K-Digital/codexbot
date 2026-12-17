@@ -36,8 +36,8 @@ export function createA2A({catalog,state,enqueue,persist,cancel,answerInput,pend
   const m=params.message;if(!m||typeof m.messageId!=='string'||!m.messageId.trim()||m.messageId.length>200)invalid('message.messageId é obrigatório.');
   if(m.role!==(legacy?'user':'ROLE_USER')||!Array.isArray(m.parts)||!m.parts.length||m.parts.length>16)invalid('Mensagem de usuário com 1–16 partes é obrigatória.');
   if(params.tenant!==undefined)invalid('Este endpoint não utiliza tenant.');
-  const config=params.configuration||{};if(config.historyLength!==undefined&&(!Number.isInteger(config.historyLength)||config.historyLength<0))invalid('historyLength inválido.');if(config.pushNotificationConfig||config.taskPushNotificationConfig)throw new A2AError(-32003,'Push notifications não são suportadas.');
-  if(config.acceptedOutputModes?.length&&!config.acceptedOutputModes.includes('text/plain'))throw new A2AError(-32005,'A saída suportada é text/plain.');
+  const config=params.configuration&&typeof params.configuration==='object'?params.configuration:{};if(config.historyLength!==undefined&&(!Number.isInteger(config.historyLength)||config.historyLength<0))invalid('historyLength inválido.');if(config.pushNotificationConfig||config.taskPushNotificationConfig)throw new A2AError(-32003,'Push notifications não são suportadas.');
+  if(config.acceptedOutputModes!==undefined&&!Array.isArray(config.acceptedOutputModes))invalid('acceptedOutputModes inválido.');if(config.acceptedOutputModes?.length&&!config.acceptedOutputModes.includes('text/plain'))throw new A2AError(-32005,'A saída suportada é text/plain.');
   const fingerprint=createHash('sha256').update(JSON.stringify(m)).digest('hex');
   const existing=state.jobs.find(j=>visible(j,agentId,principal)&&j.a2a.messageId===m.messageId);
   if(existing){if(existing.a2a.fingerprint!==fingerprint)invalid('messageId já usado com outro conteúdo.');return existing;}
@@ -50,7 +50,7 @@ export function createA2A({catalog,state,enqueue,persist,cancel,answerInput,pend
   const text=[],files=[];
   // Validate every part before writing files or enqueueing work. Remote URLs are never fetched.
   // Base64 is checked with a flat pattern: grouped quantifiers overflow the regexp stack on multi-MB payloads.
-  for(const p of m.parts){if(typeof p.text==='string'){text.push(p.text);continue;}
+  for(const p of m.parts){if(!p||typeof p!=='object')invalid('Cada parte da mensagem deve ser um objeto.');if(typeof p.text==='string'){text.push(p.text);continue;}
    const bytes=legacy?p.kind==='file'&&p.file?.bytes:p.raw;
    const name=legacy?p.file?.name:p.filename;
    if(typeof bytes!=='string'||bytes.length>140000000||bytes.length%4!==0||!/^[A-Za-z0-9+/]*={0,2}$/.test(bytes))throw new A2AError(-32005,'Use texto ou arquivo base64 (raw em 1.0, file.bytes em 0.3). URLs e dados estruturados não são aceitos.');
@@ -94,7 +94,7 @@ export function createA2A({catalog,state,enqueue,persist,cancel,answerInput,pend
    if(!res.destroyed)send(200,{jsonrpc:'2.0',id,result});
   }catch(e){
    // System errors carry string codes and absolute paths; external clients get a generic message instead.
-   const internal=typeof e?.code==='string'||e?.syscall!==undefined||e?.errno!==undefined;
+   const internal=typeof e?.code==='string'||e?.syscall!==undefined||e?.errno!==undefined||e instanceof TypeError||e instanceof RangeError||e instanceof ReferenceError;
    const error=internal?{code:-32603,message:'Erro interno ao processar a requisição.'}:{code:Number.isInteger(e?.code)?e.code:(e instanceof SyntaxError?-32700:-32602),message:e?.message};
    if(!res.headersSent)send(200,{jsonrpc:'2.0',id,error});else res.end();}
  }

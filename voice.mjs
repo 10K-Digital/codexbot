@@ -19,7 +19,7 @@ export function createVoice({root,execute=execFile}){
    const text=await new Promise((resolve,reject)=>execute(python,[path.join(root,'scripts/transcribe.py'),file,['pt','en','es'].includes(language)?language:'auto'],{timeout:180000,maxBuffer:1024*1024,env:{...process.env,HF_HUB_OFFLINE:'1'}},(error,stdout)=>error?reject(Error('Não foi possível transcrever este áudio. Use até 3 minutos.')):resolve(stdout)));
    let result;try{result=JSON.parse(text);}catch{throw Error('Não foi possível transcrever este áudio. Use até 3 minutos.');}
    if(!result||typeof result!=='object'||typeof result.text!=='string'||!result.text.trim())throw Error('Não foi detectada fala. Tente gravar novamente.');return {text:result.text.slice(0,20000),language:result.language};
-  }finally{try{if(handle)await handle.close();}finally{if(file)fs.rmSync(file,{force:true});busy=false;}}
+  }finally{busy=false;try{if(handle)await handle.close();}catch{}try{if(file)fs.rmSync(file,{force:true});}catch{}}
  }
  return {status,transcribe};
 }

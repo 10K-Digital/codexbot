@@ -71,7 +71,8 @@
 
 - **Branch base**: `main` (`e3350f4`, já com o PR #3).
 - **Método**: leitura de todos os módulos de runtime (`server.mjs`, `a2a.mjs`, `routines.mjs`, `routing.mjs`, `voice.mjs`, `public-access.mjs`, `virtual-browser.mjs`, `feedback.mjs`, `management.mjs`, `push.mjs`, instaladores), reprodução de cada suspeita com um teste que falha antes da correção (TDD) e medição quando o achado era de desempenho.
-- **Fora de escopo (não alterado)**: autenticação/autorização, pagamentos, migrações, retenção de dados, instalador/serviço launchd, segredos.
+- **Fora de escopo (não alterado)**: modelo de autenticação/autorização (o único ajuste em `clientPrincipal` apenas nega acesso quando o repositório de clientes está ilegível), pagamentos, migrações, política de retenção de dados do usuário (o teto de 1000 entradas da memória de falhas é um limite operacional, não retenção de conversas), instalador/serviço launchd, gestão de segredos.
+- **Revisão cruzada**: Gemini 4 Neon (somente leitura) revisou o commit; rodada 1: CRITICAL=0 HIGH=0 MEDIUM=2 LOW=6, todos tratados abaixo (ver "Achados da revisão cruzada").
 - **Suíte inicial**: 166/166 (após `npm ci`; sem `node_modules` o worktree falha em `features`, `queue-integration` e `threads-integration` por `web-push` ausente — não é defeito do código).
 
 ### HIGH (corrigido)
@@ -106,22 +107,29 @@
 8. `live-voice.mjs` — `void stop()` sem `.catch`: se `finish()` lançar (ex.: disco cheio em `persist()`), vira *unhandled rejection*.
 9. `server.mjs` — o leitor de linhas do executor usa `catch{}` e engole também exceções de `handleEvent`, escondendo defeitos de programação.
 
+### Achados da revisão cruzada (Gemini 4 Neon, rodada 1) — corrigidos no commit seguinte
+
+- **MEDIUM — EPIPE derrubava o servidor** (`server.mjs`, `connect()`): sem listener `error` em `child.stdin` nem no `WriteStream` de `codex.log`, uma escrita no executor recém-encerrado emitia EPIPE não tratado. A primeira passagem havia descartado a suspeita por não reproduzi-la com `stdin` fechado; o revisor reproduziu escrevendo após `SIGKILL` do filho. Corrigido com listeners em ambos. Não há teste determinístico (depende de corrida entre a saída do filho e a escrita), então a cobertura é por inspeção.
+- **MEDIUM — asset estático ausente derrubava o servidor** (`server.mjs`, pré-existente): `writeHead(200)` antes de `readFileSync`; falha na leitura levava a um segundo `writeHead` (`ERR_HTTP_HEADERS_SENT`) dentro do `catch`. Agora lê antes de responder e o `catch` respeita `headersSent`. Teste novo.
+- **LOW**: lock da voz preso se a limpeza do arquivo temporário falhasse; `brokenRoutines` nunca era limpo e `catch` acessava `r.id` de item nulo; `TypeError`/`RangeError` vazavam mensagens do V8 a clientes A2A e `parts:[null]`/`acceptedOutputModes` não objeto geravam esses erros; CLI `a2a-clients` com JSON `null`, `.tmp` órfão, `revoke` sem tratamento e leitura de `install.json` mesmo com `EQUIPE_HOME`; testes frágeis (timers pendentes, `errors` não verificado, caminho fora do diretório temporário); contagem/escopo do relatório. Todos corrigidos, com testes para os comportamentos exercitáveis.
+
 ### Investigado e descartado
 
-- **EPIPE no `stdin` do executor**: suspeita de queda do processo ao escrever em um filho encerrado; não reproduzido (servidor sobreviveu com o `stdin` fechado), nenhuma mudança feita.
 - **`//x`**: é interpretado como host `x` com caminho `/`; serve a página inicial e não contorna autenticação (rotas `/api/*` seguem exigindo token).
 - **Segredos em logs**: nenhum `console.*` imprime tokens, senhas ou conteúdo de conversas; mensagens de erro a clientes externos agora são sanitizadas (MEDIUM #5). `scripts/check-source.mjs` passa.
 
 ### Verificações locais (segunda passagem)
 
-- `npm test`: **174 testes, 174 aprovados, 0 falhas** (166 anteriores + 8 novos: 2 em `tests/server-hardening.test.mjs`, 6 em `tests/robustness.test.mjs`).
+- `npm test`: **178 testes, 178 aprovados, 0 falhas** (166 anteriores + 12 novos: 3 em `tests/server-hardening.test.mjs`, 9 em `tests/robustness.test.mjs`).
 - `node scripts/check-source.mjs`: passou. `npm audit`: 0 vulnerabilidades. `git diff --check`: limpo.
 
 ### Consolidado após a segunda passagem
 
-| Severidade | Encontrados (2ª passagem) | Corrigidos | Em aberto (total do relatório) |
+| Severidade | Encontrados na 2ª passagem (incl. revisão cruzada) | Corrigidos | Em aberto (total do relatório) |
 | --- | ---: | ---: | ---: |
 | CRITICAL | 0 | 0 | 0 |
 | HIGH | 1 | 1 | 0 |
-| MEDIUM | 5 | 5 | 0 |
-| LOW | 3 corrigidos + 9 pendentes | 3 | 9 |
+| MEDIUM | 7 | 7 | 0 |
+| LOW | 3 + 6 (revisão) + 9 pendentes | 9 | 9 |
+
+Os 9 LOW em aberto são os itens da seção "Pendentes" (todos herdados ou dependentes de decisão do proprietário). O item LOW #1 da primeira passagem (`a2a-clients.mjs`) foi corrigido; o MEDIUM #6 da primeira passagem foi reclassificado como LOW (pendente #3).
