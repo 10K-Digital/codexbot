@@ -29,8 +29,11 @@ export function createRoutines({state,persist,feedback,hasFeedbackAgent=()=>true
   state.routines=state.routines.filter(r=>r.id!==id);if(state.scheduleSlots)delete state.scheduleSlots[id];persist();return {ok:true};
  }
  function call(job,name,args){if(!job||job.a2a||job.feedbackReview)throw Error('Rotinas disponíveis apenas nas tarefas do proprietário.');if(name==='team_list_routines')return list(args);if(name==='team_update_routine')return update(args);throw Error('Ferramenta desconhecida.');}
+ const brokenRoutines=new Set();
  function tick(){
   for(const r of state.routines){
+   // A malformed routine (for example an invalid time zone) must not stop the others or crash the timer.
+   try{
    if(!r.enabled)continue;
    const once=r.schedule?.kind==='once';
    if(once&&(r.dispatchedAt||Date.parse(r.schedule.at)>now()||!Number.isFinite(Date.parse(r.schedule.at))))continue;
@@ -41,6 +44,7 @@ export function createRoutines({state,persist,feedback,hasFeedbackAgent=()=>true
    if(once){r.enabled=false;r.dispatchedAt=new Date(now()).toISOString();}
    try{enqueue(r.agentId,r.prompt,{from:'Rotina: '+r.name,routineId:r.id});persist();}
    catch(e){if(once){r.enabled=true;delete r.dispatchedAt;state.scheduleSlots[r.id]=previous;}persist();onError(r,e);}
+   }catch(e){if(!brokenRoutines.has(r.id)){brokenRoutines.add(r.id);try{onError(r,e);}catch{}}}
   }
  }
  function setTimezone(value){const zone=validTimezone(value);if(state.timezone!==zone){state.timezone=zone;persist();}return {timezone:state.timezone};}

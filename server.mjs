@@ -246,15 +246,16 @@ function clientPrincipal(req,remoteOK){
  const match=/^Bearer ([A-Za-z0-9_-]{40,})$/.exec(req.headers.authorization||'');if(!match)return null;
  const file=path.join(DATA,'a2a-clients.json');if(!fs.existsSync(file))return null;
  const hash=createHash('sha256').update(match[1]).digest('hex');
- const c=JSON.parse(fs.readFileSync(file,'utf8')).clients.find(c=>!c.revoked&&sameSecret(hash,c.hash));
- return c?{id:c.id,agentIds:c.agentIds}:null;
+ // An unreadable or corrupted client store must deny access, never crash the request handler.
+ try{const c=(JSON.parse(fs.readFileSync(file,'utf8')).clients||[]).find(c=>!c.revoked&&sameSecret(hash,c.hash));return c?{id:c.id,agentIds:c.agentIds}:null;}catch{return null;}
 }
 const a2a=createA2A({catalog,state,enqueue,persist,cancel:cancelJob,attachments,baseUrl:REMOTE||`http://127.0.0.1:${PORT}`,pendingFor:job=>[...pending.values()].filter(r=>!r.response&&r.agentId===job.agentId&&running.get(r.agentId)?.id===job.id),answerInput:async(job,text)=>{const r=[...pending.values()].find(r=>!r.response&&r.agentId===job.agentId&&r.method==='item/tool/requestUserInput');if(!r||r.params.questions?.length!==1)throw Error('Responda às perguntas no painel.');decide(r.id,{answers:{[r.params.questions[0].id]:text}});}});
 const server=http.createServer(async(req,res)=>{
  const origin=req.headers.origin,host=req.headers.host;
  res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer');
  function send(code,obj){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(obj));}
- const route=a2aRoute(new URL(req.url,'http://localhost').pathname);
+ // Targets such as "//" are valid on the wire but not parseable URLs; reject them before any other work.
+ let route;try{route=a2aRoute(new URL(req.url,'http://localhost').pathname);}catch{return send(400,{error:'Requisição inválida.'});}
  const remoteHost=REMOTE&&host===new URL(REMOTE).host;
  const remoteOK=remoteAuthorized({host,login:req.headers['tailscale-user-login'],address:req.socket.remoteAddress},remote);
  if((!remoteHost&&![`127.0.0.1:${PORT}`,`localhost:${PORT}`].includes(host))||!originAllowed(origin,SITE,PORT,REMOTE))return send(403,{error:'Origem não autorizada.'});
