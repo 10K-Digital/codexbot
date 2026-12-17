@@ -17,7 +17,7 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import readline from 'node:readline';
 import {randomBytes,randomUUID,createHash} from 'node:crypto';
-import {sameSecret,originAllowed,safeText,validCron,scheduleSlot,remoteAuthorized,recordTurnError,completeTurn,executionAvailable} from './lib.mjs';
+import {sameSecret,originAllowed,safeText,validCron,scheduleSlot,remoteAuthorized,recordTurnError,completeTurn,executionAvailable,httpErrorResponse} from './lib.mjs';
 
 import {virtualBrowser} from './virtual-browser.mjs';
 import {createPush} from './push.mjs';
@@ -222,7 +222,7 @@ const liveVoice=createLiveVoice({rpc,begin:async agentId=>{
  job.status=reason==='error'?'failed':reason==='disconnected'?'interrupted':'completed';delete job.voiceContext;delete job.voiceInstructions;job.finishedAt=timestamp();running.delete(job.agentId);threadAgent.delete(job.threadId);threads.delete(`${job.agentId}:turn:${job.id}`);persist();void pump();
 },transcript:(job,role,text)=>message(job.agentId,role,text,{jobId:job.id,voice:true})});
 setInterval(()=>liveVoice.tick(),5000).unref();
-async function body(req,limit=131072){let size=0;const chunks=[];for await(const c of req){size+=c.length;if(size>limit)throw Error('Requisição muito grande');chunks.push(c);}const text=Buffer.concat(chunks).toString('utf8');return text?JSON.parse(text):{};}
+async function body(req,limit=131072){let size=0;const chunks=[];for await(const c of req){size+=c.length;if(size>limit)throw Error('Requisição muito grande');chunks.push(c);}const text=Buffer.concat(chunks).toString('utf8');try{return text?JSON.parse(text):{};}catch{throw Error('JSON inválido.');}}
 async function cancelJob(j){
  if(j.voice&&j.voiceSessionId){await liveVoice.stop(j.voiceSessionId);return;}
  if(j.status==='queued'){j.status='interrupted';j.finishedAt=timestamp();persist();return;}
@@ -246,8 +246,12 @@ function clientPrincipal(req,remoteOK){
  const match=/^Bearer ([A-Za-z0-9_-]{40,})$/.exec(req.headers.authorization||'');if(!match)return null;
  const file=path.join(DATA,'a2a-clients.json');if(!fs.existsSync(file))return null;
  const hash=createHash('sha256').update(match[1]).digest('hex');
- const c=JSON.parse(fs.readFileSync(file,'utf8')).clients.find(c=>!c.revoked&&sameSecret(hash,c.hash));
- return c?{id:c.id,agentIds:c.agentIds}:null;
+ try{
+  const parsed=JSON.parse(fs.readFileSync(file,'utf8'));
+  const clients=Array.isArray(parsed?.clients)?parsed.clients:[];
+  const c=clients.find(c=>!c.revoked&&sameSecret(hash,c.hash));
+  return c?{id:c.id,agentIds:c.agentIds}:null;
+ }catch{return null;}
 }
 const a2a=createA2A({catalog,state,enqueue,persist,cancel:cancelJob,attachments,baseUrl:REMOTE||`http://127.0.0.1:${PORT}`,pendingFor:job=>[...pending.values()].filter(r=>!r.response&&r.agentId===job.agentId&&running.get(r.agentId)?.id===job.id),answerInput:async(job,text)=>{const r=[...pending.values()].find(r=>!r.response&&r.agentId===job.agentId&&r.method==='item/tool/requestUserInput');if(!r||r.params.questions?.length!==1)throw Error('Responda às perguntas no painel.');decide(r.id,{answers:{[r.params.questions[0].id]:text}});}});
 const server=http.createServer(async(req,res)=>{
@@ -336,14 +340,27 @@ const server=http.createServer(async(req,res)=>{
   const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
-  res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));
- }catch(e){if(res.headersSent)res.destroy();else send(400,{error:e.message});}
+  const connectSources=["'self'",REMOTE?new URL(REMOTE).origin:null].filter(Boolean).join(' ');
+  const mainCSP=`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self'; connect-src ${connectSources}; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`;
+  res.writeHead(200,{'Content-Type':mime+'; charset=utf-8','Content-Security-Policy':mainCSP});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));
+ }catch(e){if(res.headersSent)res.destroy();else{const r=httpErrorResponse(e);if(r.status===500)console.error(e);send(r.status,{error:r.error});}}
 });
+server.headersTimeout=15000;
 setInterval(()=>void push.tick([...pending.values()].filter(r=>!r.response),catalog.agents).catch(()=>{}),5000).unref();
 setInterval(()=>{if(!recovery.busy)routines.tick();},15000).unref();
 const awake=spawn('/usr/bin/caffeinate',['-i','-w',String(process.pid)],{stdio:'ignore'});awake.on('error',()=>{});
 server.listen(PORT,'127.0.0.1',()=>{console.log(`Equipe em http://127.0.0.1:${PORT}/connect`);void publicAccess.start();void connect().then(pump).catch(e=>console.error(e.message));});
-async function shutdown(){persist();browser.close();child?.kill();await publicAccess.close();server.close(()=>process.exit(0));}
+let shuttingDown=false;
+async function shutdown(){
+ if(shuttingDown)return;
+ shuttingDown=true;
+ const forceExit=setTimeout(()=>process.exit(0),5000);
+ forceExit.unref?.();
+ persist();browser.close();child?.kill();
+ try{await publicAccess.close();}catch{}
+ server.close(()=>{clearTimeout(forceExit);process.exit(0);});
+ server.closeAllConnections?.();
+}
 process.once('SIGTERM',()=>void shutdown());
 process.once('SIGINT',()=>void shutdown());
 
