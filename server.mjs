@@ -337,7 +337,7 @@ const server=http.createServer(async(req,res)=>{
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
   res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));
- }catch(e){send(400,{error:e.message});}
+ }catch(e){if(res.headersSent)res.destroy();else send(400,{error:e.message});}
 });
 setInterval(()=>void push.tick([...pending.values()].filter(r=>!r.response),catalog.agents).catch(()=>{}),5000).unref();
 setInterval(()=>{if(!recovery.busy)routines.tick();},15000).unref();
