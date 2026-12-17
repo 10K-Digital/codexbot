@@ -89,6 +89,8 @@
 4. **`routing.mjs` — memória de falhas frágil e ilimitada**: arquivo corrompido impedia a inicialização, e o histórico crescia sem limite com gravação síncrona do arquivo inteiro a cada registro. Arquivo ilegível é preservado como `task-failures.json.corrupt-<ts>` e o serviço inicia vazio; o histórico é limitado a 1000 entradas (`MAX_FAILURE_ENTRIES`).
 5. **`a2a.mjs` — erros de sistema vazavam para clientes externos**: o `catch` usava `e.code` direto como código JSON-RPC e devolvia `e.message`. Um `ENOSPC`/`ENOENT` retornava código string e o caminho absoluto do disco. Erros de sistema agora viram `-32603` com mensagem genérica.
 
+6. **`server.mjs` — retry de tarefa podia ficar em `queued` para sempre** (pré-existente, encontrado ao investigar uma falha intermitente de `tests/threads-integration.test.mjs`): o retry com backoff era agendado por um único `setTimeout`, e timers do Node disparam antes de `Date.now()` alcançar o prazo em ~2,5% dos casos (medido: 10/400). O `pump()` então via `retryAt > Date.now()`, pulava a tarefa e nada voltava a acordá-la, mantendo a fila ocupada até outro evento. `pump()` agora rearma um timer para o próximo `retryAt` pendente (+25 ms) em toda passagem. Medição no teste de integração: **6/20 falhas no commit base → 0/20 com a correção**. Não há teste unitário determinístico (a corrida é de timer); a cobertura é o próprio teste de integração, que deixou de ser intermitente.
+
 ### LOW (corrigidos)
 
 1. **`voice.mjs`**: `busy=true` era definido antes de `mkdirSync`; se a criação do diretório falhasse, a transcrição ficava travada em "já em andamento" até reiniciar. Tudo após o lock está dentro do `try/finally`.
@@ -129,7 +131,7 @@
 | --- | ---: | ---: | ---: |
 | CRITICAL | 0 | 0 | 0 |
 | HIGH | 1 | 1 | 0 |
-| MEDIUM | 7 | 7 | 0 |
+| MEDIUM | 8 | 8 | 0 |
 | LOW | 3 + 6 (revisão) + 9 pendentes | 9 | 9 |
 
 Os 9 LOW em aberto são os itens da seção "Pendentes" (todos herdados ou dependentes de decisão do proprietário). O item LOW #1 da primeira passagem (`a2a-clients.mjs`) foi corrigido; o MEDIUM #6 da primeira passagem foi reclassificado como LOW (pendente #3).
