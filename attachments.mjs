@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 export const MAX_FILE=100*1024*1024;
-export function safeName(value){return String(value||'arquivo').split(/[\\/]/).at(-1).replace(/[\x00-\x1f\x7f]/g,'').slice(0,180)||'arquivo';}
+export function safeName(value){const cleaned=String(value||'arquivo').split(/[\\/]/).at(-1).replace(/[\x00-\x1f\x7f]/g,'').slice(0,180);return !cleaned||cleaned==='.'||cleaned==='..'?'arquivo':cleaned;}
 export function fileType(name,bytes){
  const ext=path.extname(name).toLowerCase();
  if(bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return 'image/png';
@@ -28,7 +28,7 @@ export function createAttachmentStore({directory,records,persist,frameOrigins=[]
   catch(e){await handle.close();fs.rmSync(file,{force:true});throw e;}
   await handle.close();const filename=safeName(name);const record={id,name:filename,size,mime:fileType(filename,head),owner,createdAt:new Date().toISOString()};records[id]=record;persist();return publicFile(record);
  }
- function get(id,owner){const f=records[id];if(!f||(owner&&f.owner!==owner))throw Error('Anexo não encontrado.');return f;}
+ function get(id,owner){const f=typeof id==='string'&&Object.hasOwn(records,id)?records[id]:null;if(!f||(owner&&f.owner!==owner))throw Error('Anexo não encontrado.');return f;}
  function publicFile(f){return {id:f.id,name:f.name,size:f.size,mime:f.mime};}
  function materialize(ids,owner,cwd){const dir=path.join(cwd,'anexos');fs.mkdirSync(dir,{recursive:true,mode:0o700});return ids.map(id=>{const f=get(id,owner),dest=path.join(dir,id+'-'+f.name);if(!fs.existsSync(dest))fs.copyFileSync(path.join(directory,id),dest);return {...publicFile(f),path:dest};});}
  function serve(req,res,id){const f=get(id),file=path.join(directory,id);let range;try{range=byteRange(req.headers.range,f.size);}catch{res.writeHead(416,{'Content-Range':`bytes */${f.size}`});res.end();return;}
