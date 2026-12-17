@@ -35,6 +35,7 @@ export function createA2A({catalog,state,enqueue,persist,cancel,answerInput,pend
  async function sendMessageUnlocked(params,agentId,principal,legacy){
   const m=params.message;if(!m||typeof m.messageId!=='string'||!m.messageId.trim()||m.messageId.length>200)invalid('message.messageId é obrigatório.');
   if(m.role!==(legacy?'user':'ROLE_USER')||!Array.isArray(m.parts)||!m.parts.length||m.parts.length>16)invalid('Mensagem de usuário com 1–16 partes é obrigatória.');
+  if(m.parts.some(p=>!p||typeof p!=='object'))invalid('Cada parte da mensagem deve ser um objeto.');
   if(params.tenant!==undefined)invalid('Este endpoint não utiliza tenant.');
   const config=params.configuration&&typeof params.configuration==='object'?params.configuration:{};if(config.historyLength!==undefined&&(!Number.isInteger(config.historyLength)||config.historyLength<0))invalid('historyLength inválido.');if(config.pushNotificationConfig||config.taskPushNotificationConfig)throw new A2AError(-32003,'Push notifications não são suportadas.');
   if(config.acceptedOutputModes!==undefined&&!Array.isArray(config.acceptedOutputModes))invalid('acceptedOutputModes inválido.');if(config.acceptedOutputModes?.length&&!config.acceptedOutputModes.includes('text/plain'))throw new A2AError(-32005,'A saída suportada é text/plain.');

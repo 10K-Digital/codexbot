@@ -43,6 +43,10 @@ test('one invalid routine cannot stop the scheduler or crash the process timer',
  // Each broken routine is reported once, not on every 15-second tick.
  assert.deepEqual(errors.sort(),['bad','null-cron']);api.tick();api.tick();assert.equal(errors.length,2);
  state.routines.push(null);assert.doesNotThrow(()=>api.tick());
+ // A rejected edit keeps the suppression; a persisted fix re-enables reporting.
+ assert.throws(()=>api.update({id:'bad',cron:'not a cron'}));api.tick();assert.equal(errors.length,2);
+ api.update({id:'bad',cron:'* * * * *',timezone:'America/Sao_Paulo'});api.tick();assert.equal(errors.length,2);
+ state.routines.find(r=>r.id==='bad').timezone='Broken/Again';api.tick();assert.equal(errors.length,3);
 });
 
 test('a2a-clients CLI validates its arguments and never leaves partial credentials',t=>{
@@ -68,24 +72,33 @@ test('A2A accepts large base64 attachments and still rejects malformed base64',a
 });
 
 test('A2A hides engine error messages and rejects non-object message parts',async t=>{
- const a2a=createA2A({catalog:{agents:[{id:'gm',name:'GM',description:'d'}]},state:{jobs:[],messages:[]},enqueue(){throw Error('unexpected');},persist(){},cancel(){},answerInput(){},pendingFor:()=>[],attachments:{upload:async()=>({id:'x'})},baseUrl:'http://127.0.0.1:1'});
+ let failure=null;
+ const a2a=createA2A({catalog:{agents:[{id:'gm',name:'GM',description:'d'}]},state:{jobs:[],messages:[]},enqueue(){throw failure??Error('unexpected');},persist(){},cancel(){},answerInput(){},pendingFor:()=>[],attachments:{upload:async()=>({id:'x'})},baseUrl:'http://127.0.0.1:1'});
  const call=async params=>{let body;const res={destroyed:false,headersSent:false,writeHead(){this.headersSent=true;},end(text){body=text;}};await a2a.handle({method:'POST',headers:{}},res,{agentId:'gm',legacy:false},{id:'client',agentIds:['gm']},async()=>({jsonrpc:'2.0',id:'1',method:'SendMessage',params}));return JSON.parse(body);};
  for(const params of [{message:{messageId:'a',role:'ROLE_USER',parts:[null]}},{message:{messageId:'b',role:'ROLE_USER',parts:[{text:'x'}]},configuration:{acceptedOutputModes:{length:1}}}]){const r=await call(params);assert(r.error,JSON.stringify(r));assert(!/Cannot read|undefined|null/.test(r.error.message),r.error.message);}
+ // Engine errors raised below validation must be masked as internal errors.
+ failure=new TypeError("Cannot read properties of undefined (reading 'x')");
+ const internal=await call({message:{messageId:'c',role:'ROLE_USER',parts:[{text:'hello'}]},configuration:{returnImmediately:true}});
+ assert.equal(internal.error.code,-32603);assert(!/Cannot read/.test(internal.error.message),internal.error.message);
+ // A reply to an existing task validates its parts as well.
+ const reply=await call({message:{messageId:'d',role:'ROLE_USER',taskId:'t1',parts:[null]}});assert.equal(reply.error.code,-32602);assert(!/Cannot read/.test(reply.error.message));
 });
 
 test('a2a-clients CLI reports unreadable stores cleanly and ignores a stale installation descriptor when EQUIPE_HOME is set',t=>{
- const root=tmp(t);fs.mkdirSync(path.join(root,'.runtime'),{recursive:true});fs.writeFileSync(path.join(root,'.runtime/a2a-clients.json'),'null');
- const run=(...args)=>spawnSync(process.execPath,[path.join(repo,'a2a-clients.mjs'),...args],{env:{...process.env,EQUIPE_HOME:root},encoding:'utf8'});
- const r=run('list');assert.notEqual(r.status,0);assert(!/TypeError|\n\s+at /.test(r.stderr),r.stderr);
+ const root=tmp(t),copy=tmp(t);fs.mkdirSync(path.join(root,'.runtime'),{recursive:true});fs.mkdirSync(path.join(copy,'.private'),{recursive:true});
+ fs.copyFileSync(path.join(repo,'a2a-clients.mjs'),path.join(copy,'a2a-clients.mjs'));fs.writeFileSync(path.join(copy,'.private/install.json'),'{broken');
+ const run=(...args)=>spawnSync(process.execPath,[path.join(copy,'a2a-clients.mjs'),...args],{env:{...process.env,EQUIPE_HOME:root},encoding:'utf8'});
+ // A corrupted descriptor next to the script is irrelevant when the installation is chosen explicitly.
+ const ok=run('list');assert.equal(ok.status,0,ok.stderr);assert.equal(ok.stdout.trim(),'[]');
+ fs.writeFileSync(path.join(root,'.runtime/a2a-clients.json'),'null');
+ const bad=run('list');assert.notEqual(bad.status,0);assert(!/TypeError|\n\s+at /.test(bad.stderr),bad.stderr);
 });
 
 test('voice releases its lock even when scratch cleanup fails',async t=>{
  const root=tmp(t);fs.mkdirSync(path.join(root,'.private/voice-env/bin'),{recursive:true});fs.mkdirSync(path.join(root,'.private/voice-model'),{recursive:true});fs.writeFileSync(path.join(root,'.private/voice-env/bin/python'),'');fs.writeFileSync(path.join(root,'.private/voice-model/model.bin'),'');
  const directory=path.join(root,'.runtime/voice');let calls=0;
  const voice=createVoice({root,execute:(b,a,o,cb)=>{calls++;if(calls===1)fs.chmodSync(directory,0o500);cb(null,'{"text":"ok","language":"pt"}');}});
- t.after(()=>{try{fs.chmodSync(directory,0o700);}catch{}});
- await voice.transcribe([Buffer.from('a')],'pt').catch(()=>{});
- fs.chmodSync(directory,0o700);
+ try{await voice.transcribe([Buffer.from('a')],'pt').catch(()=>{});}finally{try{fs.chmodSync(directory,0o700);}catch{}}
  // The same instance must accept the next request: a cleanup error cannot leave it "in progress".
  assert.deepEqual(await voice.transcribe([Buffer.from('b')],'pt'),{text:'ok',language:'pt'});
 });

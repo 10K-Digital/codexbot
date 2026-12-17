@@ -194,15 +194,16 @@ function finishAttempt(job){
 }
 let pumping=false,retryTimer=null;
 // Timers can fire a millisecond before Date.now() reaches the deadline. Each pass therefore re-arms a
-// timer for the earliest queued retry, otherwise an early wake-up would leave the job queued forever.
-function armRetryTimer(){clearTimeout(retryTimer);retryTimer=null;const due=state.jobs.filter(j=>j.status==='queued'&&j.retryAt>Date.now()).map(j=>j.retryAt);if(!due.length)return;retryTimer=setTimeout(()=>void pump(),Math.min(...due)-Date.now()+25);retryTimer.unref();}
-async function pump(){if(pumping||recovery.busy)return;pumping=true;try{
+// timer for the earliest retry it skipped, using the same clock reading that decided to skip it;
+// otherwise an early wake-up would leave the job queued forever.
+function armRetryTimer(nextRetry){clearTimeout(retryTimer);retryTimer=null;if(!Number.isFinite(nextRetry))return;retryTimer=setTimeout(()=>void pump(),Math.max(0,nextRetry-Date.now())+25);retryTimer.unref();}
+async function pump(){if(pumping||recovery.busy)return;pumping=true;let nextRetry=Infinity;try{
  // User decisions resume before new work, without exceeding the execution limit.
  for(const [id,r]of pending){const job=running.get(r.agentId);if(!r.response||!job||r.jobId!==job.id||job.cancelRequested||!executionAvailable(running,byAgent,r.agentId,{resume:true}))continue;
   job.status='running';delete job.resumeQueued;reply(r.rpcId,r.response);pending.delete(id);persist();
  }
- for(const job of state.jobs){if(job.status!=='queued'||job.retryAt>Date.now()||!executionAvailable(running,byAgent,job.agentId))continue;const task=start(job);starting.add(task);void task.then(()=>starting.delete(task),()=>starting.delete(task));}
- }finally{pumping=false;armRetryTimer();}}
+ const now=Date.now();for(const job of state.jobs){if(job.status!=='queued')continue;if(job.retryAt>now){nextRetry=Math.min(nextRetry,job.retryAt);continue;}if(!executionAvailable(running,byAgent,job.agentId))continue;const task=start(job);starting.add(task);void task.then(()=>starting.delete(task),()=>starting.delete(task));}
+ }finally{pumping=false;armRetryTimer(nextRetry);}}
 function decide(id,input){if(recovery.busy)throw Error('Uma recuperação está em andamento. Aguarde.');const r=pending.get(id);if(!r||r.response)throw Error('Pedido expirou.');let result;
  if(r.method==='item/tool/call')result=textOutput({approved:input.approved===true,note:String(input.note||'')});
  else if(r.method==='item/tool/requestUserInput'){const answers={};for(const q of r.params.questions||[])answers[q.id]={answers:[String(input.answers?.[q.id]||'')]};result={answers};}

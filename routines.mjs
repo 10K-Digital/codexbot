@@ -14,13 +14,13 @@ export function createRoutines({state,persist,feedback,hasFeedbackAgent=()=>true
   if(typeof b.id!=='string'||!['enabled','prompt','schedule','cron'].some(k=>b[k]!==undefined))throw Error('Informe a rotina e a alteração.');
   if(b.enabled!==undefined&&typeof b.enabled!=='boolean')throw Error('Estado inválido.');
   if(b.id===nativeId&&feedback){if(b.prompt!==undefined||b.schedule!==undefined||b.cron!==undefined)throw Error('A revisão nativa permite apenas ativar ou pausar.');const settings=feedback.publicState().settings;feedback.settings({...settings,enabled:b.enabled});return list().find(r=>r.id===nativeId);}
-  const r=state.routines.find(r=>r.id===b.id);if(!r)throw Error('Rotina desconhecida.');brokenRoutines.delete(r.id);const next={...r};if(b.schedule!==undefined||b.cron!==undefined)next.timezone=validTimezone(b.timezone===undefined?state.timezone:b.timezone);else if(b.timezone!==undefined)throw Error('Defina a agenda ao alterar o fuso horário.');
+  const r=state.routines.find(r=>r.id===b.id);if(!r)throw Error('Rotina desconhecida.');const next={...r};if(b.schedule!==undefined||b.cron!==undefined)next.timezone=validTimezone(b.timezone===undefined?state.timezone:b.timezone);else if(b.timezone!==undefined)throw Error('Defina a agenda ao alterar o fuso horário.');
   if(b.cron!==undefined){if(typeof b.cron!=='string'||!validCron(b.cron))throw Error('Expressão de agenda inválida.');next.cron=b.cron;delete next.schedule;delete next.dispatchedAt;}
   if(b.schedule!==undefined){if(b.schedule?.kind==='once'){next.schedule={kind:'once',at:onceDate(b.schedule.at,{future:true,now:now()})};next.cron=null;}else{next.cron=scheduleToCron(b.schedule);delete next.schedule;}delete next.dispatchedAt;}
   if(b.prompt!==undefined){next.prompt=safeText(b.prompt);if(r.sourceTruncated&&r.prompt.includes('Referência parcial da rotina original:')&&!next.prompt.includes('Referência parcial da rotina original:')){next.instructionsReviewedAt=new Date().toISOString();next.migrationNote='Instruções revisadas para o Codexbot. Confirme as dependências antes de ativar; evite duplicar rotinas em outros sistemas.';}}
   if(b.enabled!==undefined)next.enabled=b.enabled;
   if(next.enabled&&next.schedule?.kind==='once'){if(next.dispatchedAt)throw Error('Esta rotina já foi disparada. Escolha uma nova data para agendar novamente.');if(b.enabled===true)onceDate(next.schedule.at,{future:true,now:now()});}
-  for(const key of ['schedule','dispatchedAt'])if(!(key in next))delete r[key];Object.assign(r,next);persist();return {...view(r),running:state.jobs.some(j=>j.routineId===r.id&&['queued','running','waiting'].includes(j.status))};
+  for(const key of ['schedule','dispatchedAt'])if(!(key in next))delete r[key];Object.assign(r,next);brokenRoutines.delete(r.id);persist();return {...view(r),running:state.jobs.some(j=>j.routineId===r.id&&['queued','running','waiting'].includes(j.status))};
  }
  function remove({id}){
   if(id===nativeId)throw Error('A rotina nativa não pode ser excluída. Você pode pausá-la.');
