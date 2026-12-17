@@ -4,7 +4,7 @@ export function isImportedWrapper(instructions){return typeof instructions==='st
 export function inlineImportedInstructions(instructions,source){
  if(!isImportedWrapper(instructions))return instructions;
  if(typeof source!=='string'||!source.trim()||isImportedWrapper(source))throw Error('A referência completa da skill importada não está disponível.');
- const full=instructions.replace(marker,source.trim());
+ const full=instructions.replace(marker,()=>source.trim());
  if(full.length>100000)throw Error('As instruções completas excedem o limite da skill.');
  return full;
 }

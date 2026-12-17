@@ -15,7 +15,8 @@ export function createVoice({root,execute=execFile}){
    for await(const chunk of stream){size+=chunk.length;if(size>MAX_AUDIO)throw Error('Áudio muito grande. Use até 12 MB e 3 minutos.');await handle.writeFile(chunk);}
    await handle.close();handle=null;if(!size)throw Error('O áudio está vazio.');
    const text=await new Promise((resolve,reject)=>execute(python,[path.join(root,'scripts/transcribe.py'),file,['pt','en','es'].includes(language)?language:'auto'],{timeout:180000,maxBuffer:1024*1024,env:{...process.env,HF_HUB_OFFLINE:'1'}},(error,stdout)=>error?reject(Error('Não foi possível transcrever este áudio. Use até 3 minutos.')):resolve(stdout)));
-   const result=JSON.parse(text);if(typeof result.text!=='string'||!result.text.trim())throw Error('Não foi detectada fala. Tente gravar novamente.');return {text:result.text.slice(0,20000),language:result.language};
+   let result;try{result=JSON.parse(text);}catch{throw Error('Não foi possível transcrever este áudio. Use até 3 minutos.');}
+   if(!result||typeof result!=='object'||typeof result.text!=='string'||!result.text.trim())throw Error('Não foi detectada fala. Tente gravar novamente.');return {text:result.text.slice(0,20000),language:result.language};
   }finally{if(handle)await handle.close();fs.rmSync(file,{force:true});busy=false;}
  }
  return {status,transcribe};
