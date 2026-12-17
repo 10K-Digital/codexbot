@@ -31,3 +31,14 @@ export function executionAvailable(running,agents,agentId,{resume=false,limit=2}
  if(active.length>=limit)return false;
  return !agents.get(agentId)?.browser||![...running.values()].some(job=>job.agentId!==agentId&&agents.get(job.agentId)?.browser);
 }
+export function httpErrorResponse(err){
+ if(!err||typeof err!=='object')return {status:500,error:'Erro interno do servidor.'};
+ if(err.errno!==undefined||err.syscall||typeof err.code==='string'||err instanceof TypeError||err instanceof ReferenceError||err instanceof RangeError){
+  return {status:500,error:'Erro interno do servidor.'};
+ }
+ const msg=typeof err.message==='string'?err.message.trim():'';
+ if(!msg||/(?:^|\s)(?:\/(?:Users|home|var|tmp|etc|private|opt|Applications|System|Library)\/|file:\/\/)/i.test(msg)){
+  return {status:500,error:'Erro interno do servidor.'};
+ }
+ return {status:400,error:msg};
+}
