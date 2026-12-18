@@ -3,7 +3,9 @@ const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
 export function createRecovery({state,agents,persist,interrupt,restart,timeoutMs=5000}){
  let busy=false;
- function targets({scope,agentId}){
+ function targets(input){
+  if(!input||typeof input!=='object')throw Error('Escolha um agente válido ou todos os agentes.');
+  const {scope,agentId}=input;
   if(!['agent','all'].includes(scope)||scope==='agent'&&!agents.has(agentId))throw Error('Escolha um agente válido ou todos os agentes.');
   return state.jobs.filter(job=>active(job)&&(scope==='all'||job.agentId===agentId));
  }
@@ -13,6 +15,7 @@ export function createRecovery({state,agents,persist,interrupt,restart,timeoutMs
  }
  async function recover(input){
   if(busy)throw Error('Uma recuperação já está em andamento. Aguarde.');
+  if(!input||typeof input!=='object')throw Error('Escolha um agente válido ou todos os agentes.');
   if(input.confirmed!==true)throw Error('Confirme o cancelamento das tarefas antes de continuar.');
   const jobs=targets(input),ids=input.jobIds;
   if(!Array.isArray(ids)||ids.length!==jobs.length||new Set(ids).size!==ids.length||jobs.some(job=>!ids.includes(job.id)))throw Error('A fila mudou. Revise as tarefas novamente antes de confirmar.');
