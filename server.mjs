@@ -133,7 +133,9 @@ async function connect(){if(ready)return;if(connectionPromise)return connectionP
   const env={...process.env};delete env.OPENAI_API_KEY;delete env.CODEX_API_KEY;
   const bundled='/Applications/ChatGPT.app/Contents/Resources/codex';
   child=spawn(process.env.EQUIPE_CODEX||(fs.existsSync(bundled)?bundled:'codex'),['app-server','--listen','stdio://'],{cwd:ROOT,env,stdio:['pipe','pipe','pipe']});
-  const log=fs.createWriteStream(path.join(DATA,'codex.log'),{flags:'a',mode:0o600});child.stderr.pipe(log);
+  const log=fs.createWriteStream(path.join(DATA,'codex.log'),{flags:'a',mode:0o600});log.on('error',()=>{});child.stderr.pipe(log);
+  // Writing to an executor that has just exited emits EPIPE on stdin; without a listener Node would terminate the server.
+  child.stdin.on('error',e=>{connectionError=e.message;});
   const executor=child;readline.createInterface({input:executor.stdout}).on('line',line=>{if(executor!==child)return;try{const x=JSON.parse(line);if(x.id!==undefined&&x.method)void handleRequest(x,executor).catch(e=>{connectionError=e.message;});else if(x.id!==undefined){const r=requests.get(x.id);if(r){clearTimeout(r.timer);requests.delete(x.id);x.error?r.reject(Error(x.error.message)):r.resolve(x.result);}}else handleEvent(x);}catch{}});
   child.on('error',e=>{connectionError=e.message;});
   child.on('exit',()=>{ready=false;voiceResetPromise=Promise.resolve(liveVoice.reset());threads.clear();threadAgent.clear();pending.clear();for(const r of requests.values()){clearTimeout(r.timer);r.reject(Error('Codex encerrou.'));}requests.clear();for(const j of running.values()){j.status='interrupted';j.finishedAt=timestamp();delete j.resumeQueued;j.error='Codex desconectou. Revise antes de repetir.';failureMemory.record(j,{terminal:true,event:'disconnect'});}for(const m of state.messages)if(m.streaming)m.streaming=false;running.clear();persist();});
@@ -183,21 +185,25 @@ function finishAttempt(job){
  if(job.status==='failed'){
   const decision=retryDecision(job,availableModels);job.retryStop=decision.retry?null:decision.reason;
   failureMemory.record(job,{terminal:!decision.retry});
-  if(decision.retry){for(const m of state.messages.filter(m=>m.jobId===job.id&&m.role==='assistant')){m.superseded=true;m.streaming=false;}job.nextRoute=decision.route;job.status='queued';job.retryAt=Date.now()+1000*Math.pow(2,Math.max(0,(job.attempts?.length||1)-1));delete job.error;delete job.finishedAt;delete job.reportedOutcome;delete job.threadId;delete job.turnId;persist();setTimeout(()=>void pump(),Math.max(0,job.retryAt-Date.now())).unref();void pump();return;}
+  if(decision.retry){for(const m of state.messages.filter(m=>m.jobId===job.id&&m.role==='assistant')){m.superseded=true;m.streaming=false;}job.nextRoute=decision.route;job.status='queued';job.retryAt=Date.now()+1000*Math.pow(2,Math.max(0,(job.attempts?.length||1)-1));delete job.error;delete job.finishedAt;delete job.reportedOutcome;delete job.threadId;delete job.turnId;persist();void pump();return;}
   message(job.agentId,'system','Não foi possível executar: '+job.error,{jobId:job.id});
  }
  job.finishedAt=timestamp();failureMemory.resolve(job);
  if(job.replyTo){const answer=state.messages.filter(m=>m.jobId===job.id&&m.role==='assistant'&&!m.superseded).map(m=>m.text).join('\n\n');message(job.replyTo,'agent',answer||job.error||'Tarefa encerrada sem resposta.',{from:byAgent.get(job.agentId).name,jobId:job.id});}
  persist();void pump();
 }
-let pumping=false;
-async function pump(){if(pumping||recovery.busy)return;pumping=true;try{
+let pumping=false,retryTimer=null;
+// Timers can fire a millisecond before Date.now() reaches the deadline. Each pass therefore re-arms a
+// timer for the earliest retry it skipped, using the same clock reading that decided to skip it;
+// otherwise an early wake-up would leave the job queued forever.
+function armRetryTimer(nextRetry){clearTimeout(retryTimer);retryTimer=null;if(!Number.isFinite(nextRetry))return;retryTimer=setTimeout(()=>void pump(),Math.max(0,nextRetry-Date.now())+25);retryTimer.unref();}
+async function pump(){if(pumping||recovery.busy)return;pumping=true;let nextRetry=Infinity;try{
  // User decisions resume before new work, without exceeding the execution limit.
  for(const [id,r]of pending){const job=running.get(r.agentId);if(!r.response||!job||r.jobId!==job.id||job.cancelRequested||!executionAvailable(running,byAgent,r.agentId,{resume:true}))continue;
   job.status='running';delete job.resumeQueued;reply(r.rpcId,r.response);pending.delete(id);persist();
  }
- for(const job of state.jobs){if(job.status!=='queued'||job.retryAt>Date.now()||!executionAvailable(running,byAgent,job.agentId))continue;const task=start(job);starting.add(task);void task.then(()=>starting.delete(task),()=>starting.delete(task));}
- }finally{pumping=false;}}
+ const now=Date.now();for(const job of state.jobs){if(job.status!=='queued')continue;if(job.retryAt>now){nextRetry=Math.min(nextRetry,job.retryAt);continue;}if(!executionAvailable(running,byAgent,job.agentId))continue;const task=start(job);starting.add(task);void task.then(()=>starting.delete(task),()=>starting.delete(task));}
+ }finally{pumping=false;armRetryTimer(nextRetry);}}
 function decide(id,input){if(recovery.busy)throw Error('Uma recuperação está em andamento. Aguarde.');const r=pending.get(id);if(!r||r.response)throw Error('Pedido expirou.');let result;
  if(r.method==='item/tool/call')result=textOutput({approved:input.approved===true,note:String(input.note||'')});
  else if(r.method==='item/tool/requestUserInput'){const answers={};for(const q of r.params.questions||[])answers[q.id]={answers:[String(input.answers?.[q.id]||'')]};result={answers};}
@@ -246,15 +252,16 @@ function clientPrincipal(req,remoteOK){
  const match=/^Bearer ([A-Za-z0-9_-]{40,})$/.exec(req.headers.authorization||'');if(!match)return null;
  const file=path.join(DATA,'a2a-clients.json');if(!fs.existsSync(file))return null;
  const hash=createHash('sha256').update(match[1]).digest('hex');
- const c=JSON.parse(fs.readFileSync(file,'utf8')).clients.find(c=>!c.revoked&&sameSecret(hash,c.hash));
- return c?{id:c.id,agentIds:c.agentIds}:null;
+ // An unreadable or corrupted client store must deny access, never crash the request handler.
+ try{const c=(JSON.parse(fs.readFileSync(file,'utf8')).clients||[]).find(c=>!c.revoked&&sameSecret(hash,c.hash));return c?{id:c.id,agentIds:c.agentIds}:null;}catch{return null;}
 }
 const a2a=createA2A({catalog,state,enqueue,persist,cancel:cancelJob,attachments,baseUrl:REMOTE||`http://127.0.0.1:${PORT}`,pendingFor:job=>[...pending.values()].filter(r=>!r.response&&r.agentId===job.agentId&&running.get(r.agentId)?.id===job.id),answerInput:async(job,text)=>{const r=[...pending.values()].find(r=>!r.response&&r.agentId===job.agentId&&r.method==='item/tool/requestUserInput');if(!r||r.params.questions?.length!==1)throw Error('Responda às perguntas no painel.');decide(r.id,{answers:{[r.params.questions[0].id]:text}});}});
 const server=http.createServer(async(req,res)=>{
  const origin=req.headers.origin,host=req.headers.host;
  res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer');
  function send(code,obj){res.writeHead(code,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(obj));}
- const route=a2aRoute(new URL(req.url,'http://localhost').pathname);
+ // Targets such as "//" are valid on the wire but not parseable URLs; reject them before any other work.
+ let route;try{route=a2aRoute(new URL(req.url,'http://localhost').pathname);}catch{return send(400,{error:'Requisição inválida.'});}
  const remoteHost=REMOTE&&host===new URL(REMOTE).host;
  const remoteOK=remoteAuthorized({host,login:req.headers['tailscale-user-login'],address:req.socket.remoteAddress},remote);
  if((!remoteHost&&![`127.0.0.1:${PORT}`,`localhost:${PORT}`].includes(host))||!originAllowed(origin,SITE,PORT,REMOTE))return send(403,{error:'Origem não autorizada.'});
@@ -336,8 +343,9 @@ const server=http.createServer(async(req,res)=>{
   const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
-  res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));
- }catch(e){send(400,{error:e.message});}
+  const asset=fs.readFileSync(path.join(ROOT,'dist',files[url.pathname]));
+  res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(asset);
+ }catch(e){if(!res.headersSent)send(400,{error:e.message});else res.destroy();}
 });
 setInterval(()=>void push.tick([...pending.values()].filter(r=>!r.response),catalog.agents).catch(()=>{}),5000).unref();
 setInterval(()=>{if(!recovery.busy)routines.tick();},15000).unref();
