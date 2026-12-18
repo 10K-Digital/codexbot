@@ -8,7 +8,7 @@ export async function previewMessageFile({message,target,workspace}){
  if(!message||!markdownLinks(message.text).some(link=>link.target===target))throw Error('Este arquivo não está vinculado à mensagem.');
  const local=localFileTarget(target);if(!local)throw Error('Link de arquivo inválido.');
  const base=await fs.realpath(workspace),candidate=path.resolve(base,local);
- const forbidden=relative=>relative.split(path.sep).some(p=>p==='..'||p==='.private'||p==='.git'||/^\.env(?:\.|$)/.test(p)||/^(?:device-token|credentials|id_rsa|id_ed25519)(?:\.|$)/i.test(p));
+ const forbidden=relative=>relative.split(path.sep).some(p=>p==='..'||p==='.private'||p==='.runtime'||p==='.git'||p==='.ssh'||p==='.npmrc'||/^\.env(?:\.|$)/.test(p)||/\.(?:pem|key)$/i.test(p)||/^(?:device-token|credentials|id_rsa|id_ed25519)(?:\.|$)/i.test(p));
  let resolved;try{resolved=await fs.realpath(candidate);}catch{throw Error('Arquivo não encontrado. Peça ao agente para gerar ou anexar o arquivo novamente.');}
  const relative=path.relative(base,resolved);if(!relative||path.isAbsolute(relative)||forbidden(relative))throw Error('Este arquivo não pode ser aberto na prévia.');
  const handle=await fs.open(resolved,constants.O_RDONLY|constants.O_NOFOLLOW);
