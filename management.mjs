@@ -54,14 +54,17 @@ export function management({catalog,state,root,persist,byAgent,resetAgent}){
   if(isNativeSkill(skill))throw Error('Skills nativas são gerenciadas pelo sistema e não podem ser excluídas.');
   const affected=catalog.agents.filter(a=>a.skills?.includes(id));
   const archive=path.join(root,'.runtime/deleted-skills');fs.mkdirSync(archive,{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(archive,randomUUID()+'.json'),JSON.stringify({skill,agentIds:affected.map(a=>a.id),instructions:fs.existsSync(skill.path)?fs.readFileSync(skill.path,'utf8'):null,deletedAt:new Date().toISOString()},null,2),{mode:0o600});
-  catalog.skills=catalog.skills.filter(s=>s.id!==id);for(const a of affected)a.skills=a.skills.filter(s=>s!==id);save();
+  fs.writeFileSync(path.join(archive,randomUUID()+'.json'),JSON.stringify({skill,agentIds:affected.map(a=>a.id),instructions:skill.path&&fs.existsSync(skill.path)?fs.readFileSync(skill.path,'utf8'):null,deletedAt:new Date().toISOString()},null,2),{mode:0o600});
+  const previousSkills=catalog.skills,previousAgentSkills=affected.map(a=>[a,a.skills]);
+  catalog.skills=catalog.skills.filter(s=>s.id!==id);for(const a of affected)a.skills=a.skills.filter(s=>s!==id);
+  try{save();}catch(e){catalog.skills=previousSkills;for(const [a,skills] of previousAgentSkills)a.skills=skills;throw e;}
   return {ok:true};
  }
  function channel(b){const name=text(b.name,80),members=[...new Set(b.members||[])];if(!members.length||members.length>20||members.some(id=>!byAgent.has(id)))throw Error('Selecione entre 1 e 20 agentes válidos.');const existing=b.id?state.channels.find(c=>c.id===b.id):null;if(b.id&&!existing)throw Error('Canal não encontrado.');const c={id:existing?.id||randomUUID(),name,description:String(b.description||'').slice(0,2000),members};if(existing)Object.assign(existing,c);else state.channels.push(c);persist();return c;
  }
- function migrateImportedSkills(){let count=0;for(const s of [...catalog.skills]){if(isNativeSkill(s))continue;const instructions=fs.readFileSync(s.path,'utf8');if(!isImportedWrapper(instructions))continue;const source=fs.readFileSync(path.join(path.dirname(s.path),'source.md'),'utf8');skill({...s,instructions:inlineImportedInstructions(instructions,source)});count++;}return count;}
- function readSkill(id){const s=catalog.skills.find(s=>s.id===id);if(!s)throw Error('Skill não encontrada.');if(isNativeSkill(s))throw Error('As instruções de skills nativas são gerenciadas pelo sistema.');const instructions=fs.readFileSync(s.path,'utf8');return {...publicSkill(s),instructions:isImportedWrapper(instructions)?inlineImportedInstructions(instructions,fs.readFileSync(path.join(path.dirname(s.path),'source.md'),'utf8')):instructions};}
+ function readTextFile(file,message){if(!file)throw Error(message);try{return fs.readFileSync(file,'utf8');}catch{throw Error(message);}}
+ function migrateImportedSkills(){let count=0;for(const s of [...catalog.skills]){if(isNativeSkill(s))continue;let instructions;try{instructions=readTextFile(s.path,'As instruções da skill não estão disponíveis.');}catch{continue;}if(!isImportedWrapper(instructions))continue;let source;try{source=readTextFile(path.join(path.dirname(s.path),'source.md'),'A referência completa da skill importada não está disponível.');}catch{continue;}skill({...s,instructions:inlineImportedInstructions(instructions,source)});count++;}return count;}
+ function readSkill(id){const s=catalog.skills.find(s=>s.id===id);if(!s)throw Error('Skill não encontrada.');if(isNativeSkill(s))throw Error('As instruções de skills nativas são gerenciadas pelo sistema.');const instructions=readTextFile(s.path,'As instruções da skill não estão disponíveis.');return {...publicSkill(s),instructions:isImportedWrapper(instructions)?inlineImportedInstructions(instructions,readTextFile(path.join(path.dirname(s.path),'source.md'),'A referência completa da skill importada não está disponível.')):instructions};}
  function installNativeSkill(b){const id=b.id||slug(b.name);if(!nativeIds.has(id))throw Error('Skill nativa desconhecida.');return skill(b,true);}
  return {agent,deleteAgent,skill,deleteSkill,channel,readSkill,installNativeSkill,migrateImportedSkills};
 }
