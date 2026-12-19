@@ -22,6 +22,12 @@ test('preview renders referenced workspace text inertly, handles missing files a
  await fs.writeFile(path.join(root,'outside.txt'),'private');await assert.rejects(load('../outside.txt'),/não pode/);
  await fs.symlink(path.join(root,'outside.txt'),path.join(workspace,'linked.txt'));await assert.rejects(load('linked.txt'),/não pode/);
  await fs.writeFile(path.join(workspace,'.env'),'SECRET');await assert.rejects(load('.env'),/não pode/);
+ await fs.mkdir(path.join(workspace,'.runtime'),{recursive:true});await fs.writeFile(path.join(workspace,'.runtime','buzz-token'),'tok');await assert.rejects(load('.runtime/buzz-token'),/não pode/);
+ await fs.mkdir(path.join(workspace,'.ssh'),{recursive:true});await fs.writeFile(path.join(workspace,'.ssh','config'),'Host *');await assert.rejects(load('.ssh/config'),/não pode/);
+ await fs.writeFile(path.join(workspace,'.npmrc'),'//registry/:_authToken=x');await assert.rejects(load('.npmrc'),/não pode/);
+ await fs.writeFile(path.join(workspace,'cert.pem'),'PEM');await assert.rejects(load('cert.pem'),/não pode/);
+ await fs.mkdir(path.join(workspace,'nested'),{recursive:true});await fs.writeFile(path.join(workspace,'nested','CERT.PEM'),'PEM');await assert.rejects(load('nested/CERT.PEM'),/não pode/);
+ await fs.writeFile(path.join(workspace,'private.key'),'KEY');await assert.rejects(load('private.key'),/não pode/);
  await fs.writeFile(path.join(workspace,'huge.txt'),Buffer.alloc(8*1024*1024+1));await assert.rejects(load('huge.txt'),/grande demais/);
  await fs.writeFile(path.join(workspace,'image.png'),Buffer.from([137,80,78,71,13,10,26,10]));assert.equal((await load('image.png')).mime,'image/png');
 });
