@@ -33,10 +33,16 @@ export function findCloudflared(){
 }
 // This listener is exclusively for cloudflared. It never trusts Tailscale,
 // browser bearer tokens, or any identity/authorization headers from the tunnel.
-export function createPublicAccess({root,bridgePort,bridgeToken,port=bridgePort+1,spawnTunnel=spawn,cloudflared=findCloudflared}){
+export function createPublicAccess({root,bridgePort,bridgeToken,port=bridgePort+1,spawnTunnel=spawn,cloudflared=findCloudflared,onError=null,retryDelayMs=15000,maxRetryDelayMs=300000,maxRetries=10}){
  const file=path.join(root,'.private/config.json'),tokenFile=path.join(root,'.runtime/public-tunnel-token');
+ const baseDelay=Number.isFinite(retryDelayMs)&&retryDelayMs>=0?retryDelayMs:15000;
+ const capDelay=Number.isFinite(maxRetryDelayMs)&&maxRetryDelayMs>=baseDelay?maxRetryDelayMs:Math.max(baseDelay,300000);
+ const retryLimit=Number.isInteger(maxRetries)&&maxRetries>=0?maxRetries:10;
  const read=()=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{};
- let config=read().publicAccess||{enabled:false},server=null,child=null,retry=null,status='disabled',revision=0,closed=false,serial=Promise.resolve(),verifying=0;
+ let config={enabled:false},server=null,child=null,retry=null,status='disabled',revision=0,closed=false,serial=Promise.resolve(),verifying=0,failures=0;
+ const sanitize=value=>{let text=String(value||'Erro desconhecido.');for(const secret of [config?.tunnelToken,bridgeToken,config?.passwordHash?.hash,config?.passwordHash?.salt])if(typeof secret==='string'&&secret.length>=6)text=text.replaceAll(secret,'[redacted]');if(typeof root==='string'&&root.length>1)text=text.replaceAll(root,'[root]');return text;};
+ const reportError=(stage,error)=>{if(typeof onError!=='function')return;try{onError({stage,code:typeof error?.code==='string'?error.code:null,message:sanitize(error?.code||error?.message||'Erro desconhecido.')});}catch{}};
+ try{config=read().publicAccess||{enabled:false};}catch{status='error';reportError('config',Error('Configuração ilegível.'));}
  const sessions=new Map(),attempts=new Map(),proxies=new Set();let windowStart=Date.now(),windowCount=0;
  const getStatus=()=>({enabled:config.enabled===true,requireTailscalePassword:config.requireTailscalePassword===true,origin:config.origin||'',passwordSet:!!config.passwordHash,tunnelConfigured:!!config.tunnelToken,connectorInstalled:!!cloudflared(),status,port:server?.address()?.port||port,authentication:'password'});
  function save(next){const all=read();all.publicAccess=next;const tmp=file+'.public.tmp';fs.writeFileSync(tmp,JSON.stringify(all,null,2),{mode:0o600});fs.renameSync(tmp,file);config=next;}
@@ -96,26 +102,52 @@ export function createPublicAccess({root,bridgePort,bridgeToken,port=bridgePort+
  upstream.setTimeout(200000,()=>upstream.destroy());res.on('close',()=>upstream.destroy());req.pipe(upstream);
  }
  async function stop(){
- revoke();clearTimeout(retry);retry=null;
- if(child){const old=child;child=null;old.kill('SIGTERM');const timer=setTimeout(()=>old.kill('SIGKILL'),3000);timer.unref();old.once('exit',()=>clearTimeout(timer));}
+ revoke();clearTimeout(retry);retry=null;failures=0;
+ if(child){
+  const old=child;child=null;
+  let exited=(old.exitCode!==undefined&&old.exitCode!==null)||!!old.signalCode,timer=null;
+  const onExit=()=>{exited=true;clearTimeout(timer);};
+  old.once?.('exit',onExit);
+  try{old.kill('SIGTERM');}catch(error){reportError('stop',error);}
+  if(!exited){timer=setTimeout(()=>{try{old.kill('SIGKILL');}catch{}},3000);timer.unref?.();}
+  else old.off?.('exit',onExit);
+ }
  if(server){const old=server;server=null;old.closeAllConnections();await new Promise(resolve=>old.close(resolve));}
  status='disabled';
  }
+ function scheduleRetry(error){
+ if(error)reportError('tunnel',error);
+ if(closed||!config.enabled)return;
+ failures++;
+ if(failures>retryLimit){status='error';reportError('tunnel-limit',Error('Limite de reconexões do túnel atingido.'));return;}
+ const delay=Math.min(capDelay,baseDelay*2**(failures-1));
+ status='reconnecting';clearTimeout(retry);retry=setTimeout(launch,delay);retry.unref?.();
+ }
  function launch(){
+ clearTimeout(retry);retry=null;
  if(closed||!config.enabled||child)return;
  const binary=cloudflared();if(!binary){status='connector-missing';return;}
- fs.writeFileSync(tokenFile,config.tunnelToken,{mode:0o600});fs.chmodSync(tokenFile,0o600);
- status='connecting';const proc=spawnTunnel(binary,['tunnel','--no-autoupdate','run','--token-file',tokenFile],{stdio:['ignore','ignore','pipe'],env:{PATH:process.env.PATH,HOME:process.env.HOME}});child=proc;
+ let proc;
+ try{
+  fs.writeFileSync(tokenFile,config.tunnelToken,{mode:0o600});fs.chmodSync(tokenFile,0o600);
+  status='connecting';
+  proc=spawnTunnel(binary,['tunnel','--no-autoupdate','run','--token-file',tokenFile],{stdio:['ignore','ignore','pipe'],env:{PATH:process.env.PATH,HOME:process.env.HOME}});
+  if(!proc||typeof proc.once!=='function')throw Error('Não foi possível iniciar o conector do túnel.');
+ }catch(error){child=null;scheduleRetry(error);return;}
+ child=proc;
  // Inspect only the readiness marker; raw connector output may contain private data.
- proc.stderr?.on('data',chunk=>{if(child===proc&&String(chunk).includes('Registered tunnel connection'))status='connected';});
- const ended=()=>{if(child!==proc)return;child=null;status='reconnecting';retry=setTimeout(launch,15000);retry.unref();};proc.once('error',ended);proc.once('exit',ended);
+ proc.stderr?.on('data',chunk=>{if(child===proc&&String(chunk).includes('Registered tunnel connection')){failures=0;status='connected';}});
+ const ended=reason=>{if(child!==proc)return;child=null;scheduleRetry(reason instanceof Error?reason:Error('Conector do túnel encerrado.'));};proc.once('error',ended);proc.once('exit',ended);
  }
  async function start(){
  if(!config.enabled||closed)return;
  publicOrigin(config.origin);if(!config.passwordHash||!config.tunnelToken)throw Error('Configure uma senha e o túnel antes de ativar.');
- server=http.createServer((req,res)=>{void handle(req,res).catch(()=>{if(!res.headersSent)reply(res,400,{error:'Requisição inválida.'});else res.destroy();});});
- server.requestTimeout=30000;server.headersTimeout=15000;
- await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,'127.0.0.1',resolve);});launch();
+ const created=http.createServer((req,res)=>{void handle(req,res).catch(error=>{reportError('request',error);if(!res.headersSent)reply(res,400,{error:'Requisição inválida.'});else res.destroy();});});
+ created.requestTimeout=30000;created.headersTimeout=15000;
+ await new Promise((resolve,reject)=>{created.once('error',reject);created.listen(port,'127.0.0.1',()=>{created.off('error',reject);resolve();});});
+ if(closed){created.closeAllConnections();await new Promise(resolve=>created.close(resolve));return;}
+ created.on('error',error=>reportError('server',error));
+ server=created;launch();
  }
  function configure(input){const work=serial.then(async()=>{
   if(typeof input!=='object'||input===null)throw Error('Configuração inválida.');
@@ -134,8 +166,8 @@ export function createPublicAccess({root,bridgePort,bridgeToken,port=bridgePort+
   if(next.requireTailscalePassword&&!next.passwordHash)throw Error('Defina uma senha antes de exigir autenticação no Tailscale.');
   if(next.enabled&&(!next.passwordHash||!next.origin||!next.tunnelToken))throw Error('Defina a URL, a senha e o token do túnel antes de ativar.');
   if(next.enabled&&!cloudflared())throw Error('Instale o conector Cloudflare no Mac antes de ativar.');
-  await stop();save(next);try{await start();}catch{status='error';}
+  await stop();save(next);try{await start();}catch(error){status='error';reportError('start',error);}
   return getStatus();
  });serial=work.catch(()=>{});return work;}
- return {status:getStatus,configure,revoke,async tailscaleGate(req,res,origin){if(!config.requireTailscalePassword)return false;return (await handle(req,res,{tailscale:true,origin}))!==false;},async start(){try{await start();}catch{status='error';}},async close(){closed=true;await serial;await stop();},handler:handle};
+ return {status:getStatus,configure,revoke,async tailscaleGate(req,res,origin){if(!config.requireTailscalePassword)return false;return (await handle(req,res,{tailscale:true,origin}))!==false;},async start(){try{await start();}catch(error){status='error';reportError('start',error);}},async close(){closed=true;await serial;await stop();},handler:handle};
 }

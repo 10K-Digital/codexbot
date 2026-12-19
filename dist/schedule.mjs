@@ -32,6 +32,16 @@ export function onceDate(value,{future=false,now=Date.now()}={}){
  const day=value.slice(0,10);if(new Date(day+'T00:00:00Z').toISOString().slice(0,10)!==day)throw Error('Data inválida.');
  return date.toISOString();
 }
-export function routineSchedule(r){return r.schedule?.kind==='once'?r.schedule:cronToSchedule(r.cron);}
-export function describeRoutine(r,t=x=>x){return r.schedule?.kind==='once'?t('Uma única vez')+' · '+new Intl.DateTimeFormat('pt-BR',{timeZone:r.timezone||detectedTimezone(),dateStyle:'short',timeStyle:'short'}).format(new Date(r.schedule.at)):describeSchedule(r.cron,t);}
+export function routineSchedule(r){return r?.schedule?.kind==='once'?r.schedule:cronToSchedule(r?.cron);}
+export function describeRoutine(r,t=x=>x){
+ if(r?.schedule?.kind==='once'){
+  const date=new Date(r.schedule.at);
+  if(!Number.isFinite(date.getTime()))return t('Agendamento personalizado preservado');
+  for(const timeZone of [r.timezone,detectedTimezone(),'UTC'].filter(Boolean)){
+   try{return t('Uma única vez')+' · '+new Intl.DateTimeFormat('pt-BR',{timeZone,dateStyle:'short',timeStyle:'short'}).format(date);}catch{}
+  }
+  return t('Agendamento personalizado preservado');
+ }
+ return describeSchedule(r?.cron,t);
+}
 export const saoPauloInput=at=>localDateInput(at,'America/Sao_Paulo');
