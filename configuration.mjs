@@ -7,9 +7,10 @@ export function ensureInstallation(root){
  return readConfiguration(root);
 }
 export function readConfiguration(root){
- const file=path.join(root,'.private/config.json');const input=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{};
+ const file=path.join(root,'.private/config.json');let input={};
+ if(fs.existsSync(file)){try{input=JSON.parse(fs.readFileSync(file,'utf8'));}catch{throw Error('Invalid configuration JSON.');}if(!input||typeof input!=='object'||Array.isArray(input))throw Error('Configuration must be a JSON object.');}
  const config={displayName:String(input.displayName||'').slice(0,80)};
- for(const name of ['siteOrigin','remoteOrigin']){if(!input[name])continue;const url=new URL(input[name]);if(url.protocol!=='https:'||url.username||url.password||url.origin!==input[name])throw Error(name+' must be an HTTPS origin without a path or credentials.');config[name]=url.origin;}
+ for(const name of ['siteOrigin','remoteOrigin']){if(!input[name])continue;if(typeof input[name]!=='string')throw Error(name+' must be an HTTPS origin without a path or credentials.');let url;try{url=new URL(input[name]);}catch{throw Error(name+' must be an HTTPS origin without a path or credentials.');}if(url.protocol!=='https:'||url.username||url.password||url.origin!==input[name])throw Error(name+' must be an HTTPS origin without a path or credentials.');config[name]=url.origin;}
  return config;
 }
 export function writeFrontendConfiguration(root,config=readConfiguration(root)){

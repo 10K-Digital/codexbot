@@ -8,10 +8,11 @@ export function macClipboard(spawnProcess=spawn){
 }
 export async function browserClipboardAction(input,{actor,rpc,clipboard}){
  if(actor!=='user')throw Error('Clipboard disponível apenas por ação do usuário no painel.');
+ if(!input||typeof input!=='object')throw Error('Ação de clipboard inválida.');
  if(['clipboardWrite','clipboardPaste'].includes(input.action))validateClipboardText(input.text);
  if(input.action==='clipboardRead')return {text:await clipboard.read()};
  if(input.action==='clipboardWrite'){await clipboard.write(input.text);return {ok:true};}
- const commands={clipboardCopy:'copy',clipboardPaste:'paste',selectAll:'selectAll'},command=commands[input.action];if(!command)throw Error('Ação de clipboard inválida.');
+ const commands={clipboardCopy:'copy',clipboardPaste:'paste',selectAll:'selectAll'},command=Object.hasOwn(commands,input.action)?commands[input.action]:null;if(!command)throw Error('Ação de clipboard inválida.');
  if(input.action==='clipboardPaste')await clipboard.write(input.text);
  await rpc('Input.dispatchKeyEvent',{type:'keyDown',key:input.action==='selectAll'?'a':input.action==='clipboardCopy'?'c':'v',modifiers:4,commands:[command]});
  await rpc('Input.dispatchKeyEvent',{type:'keyUp',key:input.action==='selectAll'?'a':input.action==='clipboardCopy'?'c':'v',modifiers:4});
