@@ -117,6 +117,23 @@ test('renderApproval and buildApprovalResult reject malformed permissions and qu
  const qCard=renderApproval(badQuestionsReq,{el,button,submit:async()=>{}});
  assert.deepEqual(qCard.querySelectorAll('button').map(n=>n.text),[t('Não continuar')]);
  assert.throws(()=>buildApprovalResult(badQuestionsReq,{answers:{}}),/Pedido de perguntas inválido/);
+ assert.deepEqual(buildApprovalResult(badQuestionsReq,{approved:false}),{answers:{}});
+
+ const nullablePermReq={
+  method:'item/permissions/requestApproval',
+  params:{permissions:{network:null,fileSystem:{read:['/tmp/ok'],write:null}}},
+ };
+ const nullablePermView=approvalPresentation(nullablePermReq);
+ assert.equal(nullablePermView.valid,true);
+ assert.match(nullablePermView.details,/\/tmp\/ok/);
+ assert.deepEqual(buildApprovalResult(nullablePermReq,{approved:true}),{permissions:nullablePermReq.params.permissions,scope:'turn'});
+
+ const nullCmdPermReq={
+  method:'item/commandExecution/requestApproval',
+  params:{command:'ls -la',permissions:null},
+ };
+ assert.equal(approvalPresentation(nullCmdPermReq).valid,true);
+ assert.deepEqual(buildApprovalResult(nullCmdPermReq,{approved:true}),{decision:'accept'});
 
  const badQuestionItemReq={
   method:'item/tool/requestUserInput',

@@ -21,11 +21,12 @@ export function renderCard(card,{el,button,richText,submit}){
 export function validPermissions(permissions){
  if(!permissions||typeof permissions!=='object'||Array.isArray(permissions))return false;
  for(const [key,value] of Object.entries(permissions)){
-  if(key==='network'){if(!value||typeof value!=='object'||Array.isArray(value)||(value.enabled!==undefined&&typeof value.enabled!=='boolean'))return false;}
+  if(key==='network'){if(value!=null&&(typeof value!=='object'||Array.isArray(value)||(value.enabled!=null&&typeof value.enabled!=='boolean')))return false;}
   else if(key==='fileSystem'||key==='file_system'){
-   if(!value||typeof value!=='object'||Array.isArray(value))return false;
-   if(value.read!==undefined&&(!Array.isArray(value.read)||!value.read.every(x=>typeof x==='string')))return false;
-   if(value.write!==undefined&&(!Array.isArray(value.write)||!value.write.every(x=>typeof x==='string')))return false;
+   if(value==null)continue;
+   if(typeof value!=='object'||Array.isArray(value))return false;
+   if(value.read!=null&&(!Array.isArray(value.read)||!value.read.every(x=>typeof x==='string')))return false;
+   if(value.write!=null&&(!Array.isArray(value.write)||!value.write.every(x=>typeof x==='string')))return false;
   }
  }
  return true;
@@ -36,7 +37,10 @@ export function validQuestions(questions){
 export function buildApprovalResult(request,input){
  if(request.method==='item/tool/call')return {approved:input.approved===true,note:String(input.note||'')};
  if(request.method==='item/tool/requestUserInput'){
-  if(!validQuestions(request.params?.questions))throw Error('Pedido de perguntas inválido.');
+  if(!validQuestions(request.params?.questions)){
+   if(input.approved===false)return {answers:{}};
+   throw Error('Pedido de perguntas inválido.');
+  }
   const answers={};for(const q of request.params.questions)answers[q.id]={answers:[String(input.answers?.[q.id]||'')]};
   return {answers};
  }
@@ -45,7 +49,7 @@ export function buildApprovalResult(request,input){
   if(input.approved&&!validPermissions(request.params?.permissions))throw Error('Pedido de permissão inválido.');
   return {permissions:input.approved?request.params.permissions:{},scope:'turn'};
  }
- if(input.approved&&request.params?.permissions!==undefined&&!validPermissions(request.params.permissions))throw Error('Pedido de permissão inválido.');
+ if(input.approved&&request.params?.permissions!=null&&!validPermissions(request.params.permissions))throw Error('Pedido de permissão inválido.');
  return {decision:input.approved?'accept':'decline'};
 }
 
@@ -70,9 +74,9 @@ export function approvalPresentation(request){
  const parts=[readable(args?.details),readable(p.reason),readable(p.command)];
  for(const action of Array.isArray(p.commandActions)?p.commandActions:[])if(readable(action?.command))parts.push(action.command);
  for(const [file,change] of Object.entries(p.changes||{})){parts.push(file);if(readable(change?.diff))parts.push(change.diff);}
- const hasPermissions=p.permissions!==undefined||request?.method==='item/permissions/requestApproval';
+ const hasPermissions=p.permissions!=null||request?.method==='item/permissions/requestApproval';
  const permissionsValid=!hasPermissions||validPermissions(p.permissions);
- if(hasPermissions&&permissionsValid){for(const [key,value] of Object.entries(p.permissions)){if(key==='network'&&value?.enabled)parts.push(t('Acesso à rede'));if(key==='fileSystem'||key==='file_system'){for(const path of [...(value.read||[]),...(value.write||[])])parts.push(path);}}}
+ if(hasPermissions&&permissionsValid){for(const [key,value] of Object.entries(p.permissions)){if(key==='network'&&value?.enabled)parts.push(t('Acesso à rede'));if((key==='fileSystem'||key==='file_system')&&value){for(const path of [...(value.read||[]),...(value.write||[])])parts.push(path);}}}
  return {kind:'approval',title:readable(args?.action)||t('Revisar ação do agente'),details:parts.filter(Boolean).join('\n\n'),valid:permissionsValid};
 }
 export function renderApproval(request,{el,button,submit}){
