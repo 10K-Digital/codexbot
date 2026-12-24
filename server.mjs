@@ -10,6 +10,7 @@ import {createVoice} from './voice.mjs';
 import {ensureInstallation} from './configuration.mjs';
 import {validateCard,validateCardResponse,cardTool} from './smart-cards.mjs';
 import {translate,resolveLanguage} from './dist/i18n.mjs';
+import {buildApprovalResult,validQuestions} from './dist/cards.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -198,12 +199,9 @@ async function pump(){if(pumping||recovery.busy)return;pumping=true;try{
  }
  for(const job of state.jobs){if(job.status!=='queued'||job.retryAt>Date.now()||!executionAvailable(running,byAgent,job.agentId))continue;const task=start(job);starting.add(task);void task.then(()=>starting.delete(task),()=>starting.delete(task));}
  }finally{pumping=false;}}
-function decide(id,input){if(recovery.busy)throw Error('Uma recuperação está em andamento. Aguarde.');const r=pending.get(id);if(!r||r.response)throw Error('Pedido expirou.');let result;
- if(r.method==='item/tool/call')result=textOutput({approved:input.approved===true,note:String(input.note||'')});
- else if(r.method==='item/tool/requestUserInput'){const answers={};for(const q of r.params.questions||[])answers[q.id]={answers:[String(input.answers?.[q.id]||'')]};result={answers};}
- else if(r.method==='mcpServer/elicitation/request')result={action:input.approved?'accept':'decline',content:input.content||{}};
- else if(r.method==='item/permissions/requestApproval')result={permissions:input.approved?r.params.permissions:{},scope:'turn'};
- else result={decision:input.approved?'accept':'decline'};
+function decide(id,input){if(recovery.busy)throw Error('Uma recuperação está em andamento. Aguarde.');const r=pending.get(id);if(!r||r.response)throw Error('Pedido expirou.');
+ const built=buildApprovalResult(r,input);
+ const result=r.method==='item/tool/call'?textOutput(built):built;
  const j=running.get(r.agentId);if(r.jobId&&j?.id!==r.jobId)throw Error('Pedido expirou.');if(j){r.response=result;j.resumeQueued=true;}else{reply(r.rpcId,result);pending.delete(id);}message(r.agentId,'system',input.approved?'Ação aprovada pelo usuário.':'Resposta registrada / ação não aprovada.');persist();void pump();
 }
 function snapshot(){return {timezone:state.timezone,messageThreads:state.messageThreads,feedback:feedback.publicState(),channels:state.channels,agents:catalog.agents,skills:catalog.skills.map(publicSkill),routines:state.routines,jobs:state.jobs.slice(-300),messages:state.messages.slice(-1500),exchanges:state.exchanges.slice(-200),approvals:[...pending.values()].filter(r=>!r.response).map(({rpcId,...r})=>r),connection:{ready,account,error:connectionError},site:SITE,remote:REMOTE};}
@@ -249,7 +247,7 @@ function clientPrincipal(req,remoteOK){
  const c=JSON.parse(fs.readFileSync(file,'utf8')).clients.find(c=>!c.revoked&&sameSecret(hash,c.hash));
  return c?{id:c.id,agentIds:c.agentIds}:null;
 }
-const a2a=createA2A({catalog,state,enqueue,persist,cancel:cancelJob,attachments,baseUrl:REMOTE||`http://127.0.0.1:${PORT}`,pendingFor:job=>[...pending.values()].filter(r=>!r.response&&r.agentId===job.agentId&&running.get(r.agentId)?.id===job.id),answerInput:async(job,text)=>{const r=[...pending.values()].find(r=>!r.response&&r.agentId===job.agentId&&r.method==='item/tool/requestUserInput');if(!r||r.params.questions?.length!==1)throw Error('Responda às perguntas no painel.');decide(r.id,{answers:{[r.params.questions[0].id]:text}});}});
+const a2a=createA2A({catalog,state,enqueue,persist,cancel:cancelJob,attachments,baseUrl:REMOTE||`http://127.0.0.1:${PORT}`,pendingFor:job=>[...pending.values()].filter(r=>!r.response&&r.agentId===job.agentId&&running.get(r.agentId)?.id===job.id),answerInput:async(job,text)=>{const r=[...pending.values()].find(r=>!r.response&&r.agentId===job.agentId&&r.method==='item/tool/requestUserInput');if(!r||!validQuestions(r.params?.questions)||r.params.questions.length!==1)throw Error('Responda às perguntas no painel.');decide(r.id,{answers:{[r.params.questions[0].id]:text}});}});
 const server=http.createServer(async(req,res)=>{
  const origin=req.headers.origin,host=req.headers.host;
  res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer');

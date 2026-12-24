@@ -18,6 +18,37 @@ export function renderCard(card,{el,button,richText,submit}){
  if(card.actions.length)root.append(actions);root.append(status);root.onsubmit=e=>e.preventDefault();if(card.response){status.textContent=t('Resposta enviada.');for(const n of root.querySelectorAll('input,textarea,button'))n.disabled=true;}return root;
 }
 
+export function validPermissions(permissions){
+ if(!permissions||typeof permissions!=='object'||Array.isArray(permissions))return false;
+ for(const [key,value] of Object.entries(permissions)){
+  if(key==='network'){if(!value||typeof value!=='object'||Array.isArray(value)||(value.enabled!==undefined&&typeof value.enabled!=='boolean'))return false;}
+  else if(key==='fileSystem'||key==='file_system'){
+   if(!value||typeof value!=='object'||Array.isArray(value))return false;
+   if(value.read!==undefined&&(!Array.isArray(value.read)||!value.read.every(x=>typeof x==='string')))return false;
+   if(value.write!==undefined&&(!Array.isArray(value.write)||!value.write.every(x=>typeof x==='string')))return false;
+  }
+ }
+ return true;
+}
+export function validQuestions(questions){
+ return Array.isArray(questions)&&questions.length>0&&questions.every(q=>q&&typeof q==='object'&&!Array.isArray(q)&&typeof q.id==='string'&&q.id.trim().length>0&&typeof q.question==='string'&&q.question.trim().length>0);
+}
+export function buildApprovalResult(request,input){
+ if(request.method==='item/tool/call')return {approved:input.approved===true,note:String(input.note||'')};
+ if(request.method==='item/tool/requestUserInput'){
+  if(!validQuestions(request.params?.questions))throw Error('Pedido de perguntas inválido.');
+  const answers={};for(const q of request.params.questions)answers[q.id]={answers:[String(input.answers?.[q.id]||'')]};
+  return {answers};
+ }
+ if(request.method==='mcpServer/elicitation/request')return {action:input.approved?'accept':'decline',content:input.content||{}};
+ if(request.method==='item/permissions/requestApproval'){
+  if(input.approved&&!validPermissions(request.params?.permissions))throw Error('Pedido de permissão inválido.');
+  return {permissions:input.approved?request.params.permissions:{},scope:'turn'};
+ }
+ if(input.approved&&request.params?.permissions!==undefined&&!validPermissions(request.params.permissions))throw Error('Pedido de permissão inválido.');
+ return {decision:input.approved?'accept':'decline'};
+}
+
 export function approvalPresentation(request){
  const p=request?.params||{},auth=p._meta?._codex_apps?.connector_auth_failure;
  let args=p.arguments;try{if(typeof args==='string')args=JSON.parse(args);}catch{args=null;}
@@ -25,18 +56,24 @@ export function approvalPresentation(request){
  const safeLink=value=>{try{const u=new URL(value);return u.protocol==='https:'&&!u.username&&!u.password?u.href:null;}catch{return null;}};
  if(request?.method==='mcpServer/elicitation/request'){
   if(p.mode==='url'||auth?.is_auth_failure)return {kind:'link',auth:!!auth?.is_auth_failure,name:readable(auth?.connector_name)||readable(p.serverName)||'Conector',url:safeLink(p.url)||safeLink(auth?.install_url),message:readable(p.message)};
-  const schema=p.requestedSchema,properties=schema?.properties&&typeof schema.properties==='object'&&!Array.isArray(schema.properties)?schema.properties:{},fields=Object.entries(properties).map(([id,f])=>({...f,id}));
+  const schema=p.requestedSchema,validProperties=schema?.properties===undefined||(schema.properties!==null&&typeof schema.properties==='object'&&!Array.isArray(schema.properties));
+  const properties=validProperties&&schema?.properties?schema.properties:{},fields=Object.entries(properties).map(([id,f])=>({...f,id}));
   const required=Array.isArray(schema?.required)?schema.required:[];
   const validRequired=schema?.required===undefined||Array.isArray(schema.required);
-  const supported=schema?.type==='object'&&validRequired&&fields.length<=20&&fields.every(f=>!['$ref','anyOf','oneOf','allOf','not','pattern'].some(k=>k in f)&&['string','boolean','number','integer'].includes(f.type)&&(!f.enum||Array.isArray(f.enum)&&f.enum.every(x=>['string','number','boolean'].includes(typeof x))))&&required.every(id=>Object.hasOwn(properties,id));
+  const supported=schema?.type==='object'&&validProperties&&validRequired&&fields.length<=20&&fields.every(f=>!['$ref','anyOf','oneOf','allOf','not','pattern'].some(k=>k in f)&&['string','boolean','number','integer'].includes(f.type)&&(!f.enum||Array.isArray(f.enum)&&f.enum.every(x=>['string','number','boolean'].includes(typeof x))))&&required.every(id=>Object.hasOwn(properties,id));
   return {kind:'form',message:readable(p.message),fields,required,supported};
  }
- if(request?.method==='item/tool/requestUserInput')return {kind:'questions',questions:Array.isArray(p.questions)?p.questions:[]};
+ if(request?.method==='item/tool/requestUserInput'){
+  const valid=validQuestions(p.questions);
+  return {kind:'questions',questions:valid?p.questions:[],valid};
+ }
  const parts=[readable(args?.details),readable(p.reason),readable(p.command)];
  for(const action of Array.isArray(p.commandActions)?p.commandActions:[])if(readable(action?.command))parts.push(action.command);
  for(const [file,change] of Object.entries(p.changes||{})){parts.push(file);if(readable(change?.diff))parts.push(change.diff);}
- if(p.permissions&&typeof p.permissions==='object'){for(const [key,value] of Object.entries(p.permissions)){if(key==='network'&&value?.enabled)parts.push(t('Acesso à rede'));if(key==='fileSystem'||key==='file_system'){for(const path of [...(Array.isArray(value?.read)?value.read:[]),...(Array.isArray(value?.write)?value.write:[])])if(typeof path==='string')parts.push(path);}}}
- return {kind:'approval',title:readable(args?.action)||t('Revisar ação do agente'),details:parts.filter(Boolean).join('\n\n')};
+ const hasPermissions=p.permissions!==undefined||request?.method==='item/permissions/requestApproval';
+ const permissionsValid=!hasPermissions||validPermissions(p.permissions);
+ if(hasPermissions&&permissionsValid){for(const [key,value] of Object.entries(p.permissions)){if(key==='network'&&value?.enabled)parts.push(t('Acesso à rede'));if(key==='fileSystem'||key==='file_system'){for(const path of [...(value.read||[]),...(value.write||[])])parts.push(path);}}}
+ return {kind:'approval',title:readable(args?.action)||t('Revisar ação do agente'),details:parts.filter(Boolean).join('\n\n'),valid:permissionsValid};
 }
 export function renderApproval(request,{el,button,submit}){
  const view=approvalPresentation(request),root=el('form',{class:'card approval'}),actions=el('div',{class:'actions'}),error=el('p',{class:'form-error',role:'alert'});let busy=false;
@@ -63,10 +100,13 @@ export function renderApproval(request,{el,button,submit}){
   }else root.append(el('p',{},t('Este pedido usa um formulário que ainda não pode ser exibido aqui. Não continue sem revisar: abra o Codex no Mac para concluir a solicitação ou recuse e peça outra forma de continuar.')));
   actions.append(refuse());
  }else if(view.kind==='questions'){
-  root.append(el('h3',{},t('O agente precisa da sua resposta')));const inputs={};for(const q of view.questions){const label=el('label',{},q.question);const input=el('textarea',{rows:'2','aria-label':q.question,required:''});inputs[q.id]=input;label.append(input);root.append(label);}actions.append(button(t('Responder'),()=>send({answers:Object.fromEntries(Object.entries(inputs).map(([id,i])=>[id,i.value]))}),'primary'));
+  root.append(el('h3',{},t('O agente precisa da sua resposta')));
+  if(view.valid){const inputs={};for(const q of view.questions){const label=el('label',{},q.question);const input=el('textarea',{rows:'2','aria-label':q.question,required:''});inputs[q.id]=input;label.append(input);root.append(label);}actions.append(button(t('Responder'),()=>send({answers:Object.fromEntries(Object.entries(inputs).map(([id,i])=>[id,i.value]))}),'primary'));}
+  else{root.append(el('p',{},t('O pedido de perguntas está em formato inválido. Recuse e peça ao agente que envie novamente.')));actions.append(refuse());}
  }else{
   root.append(el('h3',{},view.title),el('p',{},t('Confira a ação abaixo. Ao aprovar, você autoriza o agente a executá-la.')));
-  if(view.details){root.append(el('pre',{},view.details));actions.append(button(t('Aprovar esta ação'),()=>send({approved:true}),'primary'));}
+  if(view.valid===false)root.append(el('p',{},t('O pedido de permissão está em formato inválido. Recuse e peça ao agente que reenvie a solicitação.')));
+  else if(view.details){root.append(el('pre',{},view.details));actions.append(button(t('Aprovar esta ação'),()=>send({approved:true}),'primary'));}
   else root.append(el('p',{},t('O pedido não informa o que será executado. Recuse e peça ao agente que descreva a ação antes de solicitar aprovação.')));
   actions.append(refuse());
  }

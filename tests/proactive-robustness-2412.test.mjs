@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {localFileTarget} from '../dist/file-links.mjs';
 import {localDateInput} from '../dist/timezone.mjs';
 import {createTabMemory} from '../dist/navigation.mjs';
-import {approvalPresentation,renderCard} from '../dist/cards.mjs';
+import {approvalPresentation,buildApprovalResult,renderApproval,renderCard} from '../dist/cards.mjs';
+import {t} from '../dist/i18n.mjs';
 
 test('localFileTarget rejects decoded control characters and whitespace-only paths, and handles uppercase file:// scheme',()=>{
  assert.equal(localFileTarget('notes%00.md'),null);
@@ -47,6 +48,20 @@ test('approvalPresentation handles null/malformed requests, non-array required/p
  assert.equal(badSchema.supported,false);
  assert.deepEqual(badSchema.required,[]);
 
+ const badProps=approvalPresentation({
+  method:'mcpServer/elicitation/request',
+  params:{requestedSchema:{type:'object',properties:['not-an-object']}},
+ });
+ assert.equal(badProps.kind,'form');
+ assert.equal(badProps.supported,false);
+
+ const nullProps=approvalPresentation({
+  method:'mcpServer/elicitation/request',
+  params:{requestedSchema:{type:'object',properties:null}},
+ });
+ assert.equal(nullProps.kind,'form');
+ assert.equal(nullProps.supported,false);
+
  const malformedApproval=approvalPresentation({
   method:'item/commandExecution/requestApproval',
   params:{
@@ -56,10 +71,66 @@ test('approvalPresentation handles null/malformed requests, non-array required/p
   },
  });
  assert.equal(malformedApproval.kind,'approval');
+ assert.equal(malformedApproval.valid,false);
  assert.match(malformedApproval.details,/ls -la/);
  assert.match(malformedApproval.details,/b\.txt/);
- assert.match(malformedApproval.details,/\/tmp\/b/);
+ assert.doesNotMatch(malformedApproval.details,/\/tmp\/b/);
  assert.doesNotMatch(malformedApproval.details,/^\/$/m);
+});
+
+test('renderApproval and buildApprovalResult reject malformed permissions and questions, allowing only refusal',()=>{
+ class Node{
+  constructor(tag,attrs={},text=''){this.tag=tag;this.attrs=attrs;this.text=text;this.children=[];}
+  append(...nodes){this.children.push(...nodes);}
+  querySelectorAll(tag){return this.children.flatMap(n=>[...(n.tag===tag?[n]:[]),...n.querySelectorAll(tag)]);}
+  reportValidity(){return true;}
+  setAttribute(k,v){this.attrs[k]=v;}
+ }
+ const el=(...args)=>new Node(...args);
+ const button=(text,click,cls)=>{const n=el('button',{class:cls},text);n.click=click;return n;};
+
+ const badPermReq={
+  method:'item/permissions/requestApproval',
+  params:{reason:'Need access',permissions:{fileSystem:{read:'/tmp/a',write:['/tmp/b']}}},
+ };
+ const permCard=renderApproval(badPermReq,{el,button,submit:async()=>{}});
+ assert.deepEqual(permCard.querySelectorAll('button').map(n=>n.text),[t('Não continuar')]);
+ assert.throws(()=>buildApprovalResult(badPermReq,{approved:true}),/Pedido de permissão inválido/);
+ assert.deepEqual(buildApprovalResult(badPermReq,{approved:false}),{permissions:{},scope:'turn'});
+
+ const badCmdPermReq={
+  method:'item/commandExecution/requestApproval',
+  params:{command:'ls -la',permissions:{fileSystem:{write:'not-an-array'}}},
+ };
+ const cmdCard=renderApproval(badCmdPermReq,{el,button,submit:async()=>{}});
+ assert.deepEqual(cmdCard.querySelectorAll('button').map(n=>n.text),[t('Não continuar')]);
+ assert.throws(()=>buildApprovalResult(badCmdPermReq,{approved:true}),/Pedido de permissão inválido/);
+ assert.deepEqual(buildApprovalResult(badCmdPermReq,{approved:false}),{decision:'decline'});
+
+ const badQuestionsReq={
+  method:'item/tool/requestUserInput',
+  params:{questions:{q1:'Qual é o nome?'}},
+ };
+ const qView=approvalPresentation(badQuestionsReq);
+ assert.equal(qView.kind,'questions');
+ assert.equal(qView.valid,false);
+ const qCard=renderApproval(badQuestionsReq,{el,button,submit:async()=>{}});
+ assert.deepEqual(qCard.querySelectorAll('button').map(n=>n.text),[t('Não continuar')]);
+ assert.throws(()=>buildApprovalResult(badQuestionsReq,{answers:{}}),/Pedido de perguntas inválido/);
+
+ const badQuestionItemReq={
+  method:'item/tool/requestUserInput',
+  params:{questions:[{id:'q1',question:''}]},
+ };
+ assert.equal(approvalPresentation(badQuestionItemReq).valid,false);
+ assert.throws(()=>buildApprovalResult(badQuestionItemReq,{answers:{q1:'ok'}}),/Pedido de perguntas inválido/);
+
+ const validQuestionsReq={
+  method:'item/tool/requestUserInput',
+  params:{questions:[{id:'q1',question:'Qual é o nome?'}]},
+ };
+ assert.equal(approvalPresentation(validQuestionsReq).valid,true);
+ assert.deepEqual(buildApprovalResult(validQuestionsReq,{answers:{q1:'Codex'}}),{answers:{q1:{answers:['Codex']}}});
 });
 
 test('renderCard diagram skips edges referencing missing nodes instead of crashing',()=>{
