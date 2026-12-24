@@ -1,4 +1,5 @@
 import {randomUUID,createHash} from 'node:crypto';
+import {validQuestions} from './dist/cards.mjs';
 const active=['queued','running','waiting'];
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 export class A2AError extends Error{constructor(code,message){super(message);this.code=code;}}
@@ -26,7 +27,7 @@ export function createA2A({catalog,state,enqueue,persist,cancel,answerInput,pend
   const result={...(legacy?{kind:'task'}:{}),id:job.id,contextId,status:{state:legacy?st:'TASK_STATE_'+st.replaceAll('-','_').toUpperCase(),timestamp:job.finishedAt||job.startedAt||job.createdAt}};
   if(historyLength!==0&&history.length)result.history=history.slice(-Math.min(historyLength??100,100));
   if(text)result.artifacts=[{artifactId:job.id+'-response',name:'Resposta',parts:[{...(legacy?{kind:'text'}:{}),text}]}];
-  if(job.status==='waiting'){const requests=pendingFor(job);const input=requests.filter(r=>r.method==='item/tool/requestUserInput').flatMap(r=>(r.params.questions||[]).map(q=>q.question)).join('\n');result.status.message=msg('agent',input||`Esta ação precisa da sua aprovação no painel privado: ${baseUrl}/`,'status-'+job.id);}
+  if(job.status==='waiting'){const requests=pendingFor(job);const input=requests.filter(r=>r.method==='item/tool/requestUserInput'&&validQuestions(r.params?.questions)).flatMap(r=>r.params.questions.map(q=>q.question)).join('\n');result.status.message=msg('agent',input||`Esta ação precisa da sua aprovação no painel privado: ${baseUrl}/`,'status-'+job.id);}
   else if(job.error&&['failed','interrupted'].includes(job.status))result.status.message=msg('agent',job.error,'status-'+job.id);
   return result;
  }
