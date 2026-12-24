@@ -1,8 +1,8 @@
 import {messages} from './translations.mjs';
 export const supportedLanguages=['pt','en','es'];
-export function detectLanguage(languages=[]){for(const value of languages){const base=String(value).toLowerCase().split(/[-_]/)[0];if(supportedLanguages.includes(base))return base;}return 'en';}
+export function detectLanguage(languages=[]){if(!Array.isArray(languages))return 'en';for(const value of languages){const base=String(value).toLowerCase().split(/[-_]/)[0];if(supportedLanguages.includes(base))return base;}return 'en';}
 export function resolveLanguage(preference,languages=[]){return supportedLanguages.includes(preference)?preference:detectLanguage(languages);}
-export function translate(key,language,params={}){key=String(key??'');const template=messages[key]?.[language]??key;return template.replace(/\{(\w+)\}/g,(match,name)=>Object.hasOwn(params,name)?String(params[name]):match);}
+export function translate(key,language,params={}){key=String(key??'');const safeParams=params&&typeof params==='object'?params:{};const template=messages[key]?.[language]??key;return template.replace(/\{(\w+)\}/g,(match,name)=>Object.hasOwn(safeParams,name)?String(safeParams[name]):match);}
 export function storedPreference(){try{return localStorage.getItem('equipe-language')||'auto';}catch{return 'auto';}}
 export function browserLanguages(){return typeof navigator==='undefined'?[]:navigator.languages?.length?navigator.languages:[navigator.language];}
 export function currentLanguage(){return resolveLanguage(storedPreference(),browserLanguages());}

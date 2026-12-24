@@ -10,6 +10,7 @@ export async function browserDebugPort(){
  });
 }
 export function browserLaunchArgs(directory,port){
+ if(typeof directory!=='string'||!directory.trim()||directory.includes('\0'))throw Error('Diretório do navegador inválido.');
  if(!Number.isInteger(port)||port<1024||port>65535)throw Error('Porta do navegador inválida.');
  return ['--start-minimized','--remote-debugging-address=127.0.0.1',`--remote-debugging-port=${port}`,'--user-data-dir='+directory,'--no-first-run','--no-default-browser-check','--window-size=1280,800','about:blank'];
 }
