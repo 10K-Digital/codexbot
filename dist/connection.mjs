@@ -18,6 +18,7 @@ export function attention(state,id,seen={},includeThreads=false) {
 export function createAgentPresence(){
  let previous=null,jobs=[];const celebrations=new Map();
  return {update(next,now=Date.now()){
+  if(!Array.isArray(next))return;
   if(previous)for(const job of next)if(job.status==='completed'&&previous.get(job.id)!=='completed'){
    for(const id of new Set([job.agentId,job.conversationId||job.agentId]))celebrations.set(id,{token:job.id,until:now+1000});
   }
@@ -28,10 +29,10 @@ export function paintPresence(node,id,presence){
  const {working,celebration}=presence.get(id);paintAvatar(node,id,working);
  if(celebration&&node.dataset.celebration!==celebration){node.dataset.celebration=celebration;if(!matchMedia('(prefers-reduced-motion: reduce)').matches)node.animate([{transform:'translateY(0) scale(1)'},{transform:'translateY(2px) scale(1.06,.9)',offset:.2},{transform:'translateY(-9px) scale(.96,1.04)',offset:.5},{transform:'translateY(0) scale(1.05,.95)',offset:.8},{transform:'translateY(0) scale(1)'}],{duration:650,easing:'ease-in-out'});}
 }
-export function avatarSeed(id){let hash=2166136261;for(const c of id)hash=Math.imul(hash^c.charCodeAt(0),16777619);return hash>>>0;}
+export function avatarSeed(id){let hash=2166136261;for(const c of String(id??''))hash=Math.imul(hash^c.charCodeAt(0),16777619);return hash>>>0;}
 let avatarInstance=0;
 export function paintAvatar(node,id,working=false){
- const seed=avatarSeed(id);node.classList.add('character-avatar');node.classList.toggle('working',working);
+ id=String(id??'');const seed=avatarSeed(id);node.classList.add('character-avatar');node.classList.toggle('working',working);
  if(node.dataset.character===id)return;node.dataset.character=id;
  const colors=['#9bc7b1','#e7b975','#b7a9d8','#89bfcf','#e6a79d','#c4c982','#9fb5dd'];const color=colors[seed%colors.length];
  const shapes=['M10 22Q10 10 23 10H41Q54 10 54 23V43Q54 54 42 54H22Q10 54 10 42Z','M32 8C48 8 57 20 55 36S44 57 29 55 7 44 9 29 18 8 32 8Z','M20 10H44L57 32 45 54H19L7 32Z','M15 12Q32 4 49 12L55 42Q51 57 32 55 13 57 9 42Z','M11 24Q9 10 23 13L32 7 41 13Q55 10 53 24L57 37Q54 55 32 55 10 55 7 37Z'];
