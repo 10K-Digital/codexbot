@@ -12,7 +12,7 @@ function fakeNode(name){
  return {name,parent:null,inert:false,children:[],classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c),toggle:(c,on)=>on?classes.add(c):classes.delete(c)},
   setAttribute:(k,v)=>{attrs[k]=v;},attrs,focus(){},querySelector:()=>null,
   get isConnected(){let n=this;while(n.parent)n=n.parent;return n.root===true;},
-  replaceWith(other){if(!this.parent)return;const list=this.parent.children;list[list.indexOf(this)]=other;other.parent=this.parent;this.parent=null;},
+  replaceWith(other){if(!this.parent)return;if(other!==this)other.remove();const list=this.parent.children;list[list.indexOf(this)]=other;other.parent=this.parent;this.parent=null;},
   remove(){if(!this.parent)return;const list=this.parent.children;list.splice(list.indexOf(this),1);this.parent=null;}};
 }
 function fakeDocument(){
@@ -70,7 +70,7 @@ test('avatar helpers tolerate missing identifiers',()=>{
 
 test('agent presence ignores a malformed job list without forgetting history',()=>{
  const p=createAgentPresence();p.update([{id:'j',agentId:'a',status:'running'}],100);
- assert.doesNotThrow(()=>p.update(undefined,150));assert.doesNotThrow(()=>p.update({},160));
+ assert.doesNotThrow(()=>p.update(undefined,150));assert.doesNotThrow(()=>p.update([null,7,{id:'j',agentId:'a',status:'running'}],155));assert.doesNotThrow(()=>p.update({},160));
  assert.equal(p.get('a',170).working,true);
  p.update([{id:'j',agentId:'a',status:'completed'}],200);
  assert.equal(p.get('a',210).celebration,'j');
@@ -85,6 +85,8 @@ for(const name of ['sw.js','public-sw.js'])test(name+' shows a generic notificat
  let work;handlers.push({data:null,waitUntil:p=>work=p});await work;assert.equal(shown.at(-1).title,'Equipe');
  const odd=await push(()=>({title:{x:1},body:['a'],tag:5,conversation:'thread:ok'}));
  assert.equal(odd.title,'Equipe');assert.equal(odd.options.body,'Há novidades na sua equipe.');assert.equal(odd.options.tag,'equipe');assert.equal(odd.options.data.conversation,'thread:ok');
+ const blank=await push(()=>({title:' '.repeat(130)+'Aviso',body:'   '}));
+ assert.equal(blank.title,'Aviso');assert.equal(blank.options.body,'Há novidades na sua equipe.');
  const good=await push(()=>({title:'Novo',body:'x'.repeat(1000),tag:'t1'}));
  assert.equal(good.title,'Novo');assert.equal(good.options.body.length,300);assert.equal(good.options.tag,'t1');
 });

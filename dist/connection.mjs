@@ -19,6 +19,7 @@ export function createAgentPresence(){
  let previous=null,jobs=[];const celebrations=new Map();
  return {update(next,now=Date.now()){
   if(!Array.isArray(next))return;
+  next=next.filter(job=>job&&typeof job==='object');
   if(previous)for(const job of next)if(job.status==='completed'&&previous.get(job.id)!=='completed'){
    for(const id of new Set([job.agentId,job.conversationId||job.agentId]))celebrations.set(id,{token:job.id,until:now+1000});
   }
