@@ -380,6 +380,49 @@ test('renderUsagePanel renders states, hides provider filter when absent, and sh
   assert.equal(buildUsageQueryString({ period: '7d', conversationId: 'gm' }), '/api/usage?period=7d&conversationId=gm');
 });
 
+test('regression: errorRuns renders numerically, period change clears provider/model, and filter failure does not show stale data', async () => {
+  const { doc, container } = createMiniDom();
+  let failNext = false;
+  const controller = createUsageController({
+    fetchUsage: async () => {
+      if (failNext) throw new Error('Erro simulado após troca de filtro');
+      return {
+        summary: { runs: 3, inputTokens: 900, outputTokens: 100, cachedInputTokens: 0, totalTokens: 1000, avgDurationMs: 200, errorRuns: 2, conversationCount: 1 },
+        availableFilters: { providers: ['openai'], models: ['openai/gpt-5'], conversations: [{ id: 'gm', label: 'GM' }] },
+        byPeriod: [{ windowStart: '2026-12-29T00:00:00.000Z', totalTokens: 1000, runs: 3 }],
+        byConversation: { items: [], total: 0, limit: 25, offset: 0, hasMore: false },
+        byModel: [{ model: 'openai/gpt-5', provider: 'openai', runs: 3, totalTokens: 1000 }],
+        anomalies: [],
+        meta: { ledgerExists: true, totalAnomalies: 0 },
+      };
+    },
+  });
+
+  await controller.setFilter({ provider: 'openai', model: 'openai/gpt-5' });
+  renderUsagePanel(container, controller, { document: doc });
+  const kpiValues = container.querySelectorAll('.usage-kpi-value').map((n) => n.textContent);
+  assert.equal(kpiValues[3], '2');
+  assert.ok(!kpiValues.includes('undefined'));
+
+  // Changing period clears provider/model; if fetch fails, phase becomes error (no stale data)
+  failNext = true;
+  await controller.setFilter({ period: '24h' });
+  assert.equal(controller.getState().filters.provider, '');
+  assert.equal(controller.getState().filters.model, '');
+  assert.equal(controller.getState().phase, 'error');
+  assert.equal(controller.getState().data, null);
+});
+
+test('regression: dist/app.js does not invoke icon() before paths is initialized for usage UI', () => {
+  const appSource = fs.readFileSync(new URL('../dist/app.js', import.meta.url), 'utf8');
+  const pathsIdx = appSource.indexOf('const paths=');
+  const usageTabIdx = appSource.indexOf("id:'tab-usage'");
+  assert.ok(pathsIdx > 0 && usageTabIdx > 0);
+  const slice = appSource.slice(usageTabIdx, pathsIdx);
+  assert.equal(slice.includes("icon('activity')"), false);
+  assert.ok(slice.includes("'data-icon':'activity'"));
+});
+
 test('navigation tab memory accepts usage tab', () => {
   const store = new Map();
   const storage = {

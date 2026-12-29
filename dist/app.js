@@ -104,8 +104,8 @@ function nav(){
 }
 function setTab(next){if(!tabMemory.set(selected,next))return;tab=next;all('[data-tab]').forEach(b=>{b.setAttribute('aria-selected',String(b.dataset.tab===tab));b.tabIndex=b.dataset.tab===tab?0:-1;});for(const name of ['chat','skills','routines','activity','computer','usage'])$('#'+name).hidden=name!==tab;lastRender='';panelKey='';renderPanel();}
 const computerTab=el('button',{id:'tab-computer','aria-controls':'computer',role:'tab','data-tab':'computer','aria-selected':'false',tabindex:'-1'},t('Navegador'));$('.tabs').append(computerTab);const computer=el('section',{id:'computer','aria-labelledby':'tab-computer',class:'panel scroll-panel',hidden:'',role:'tabpanel'});$('#main').append(computer);
-const usageTab=el('button',{id:'tab-usage','aria-controls':'usage',role:'tab','data-tab':'usage','aria-selected':'false',tabindex:'-1'},icon('activity'),el('span',{},t('Uso')));$('.tabs').append(usageTab);const usageSection=el('section',{id:'usage','aria-labelledby':'tab-usage',class:'panel scroll-panel',hidden:'',role:'tabpanel'});$('#main').append(usageSection);
-const conversationUsageBtn=el('button',{id:'conversation-usage',class:'icon-button',type:'button','aria-label':t('Ver uso desta conversa'),title:t('Ver uso desta conversa')},icon('activity'));
+const usageTab=el('button',{id:'tab-usage','aria-controls':'usage',role:'tab','data-tab':'usage','aria-selected':'false',tabindex:'-1'});usageTab.append(el('span',{'data-icon':'activity'}),el('span',{},t('Uso')));$('.tabs').append(usageTab);const usageSection=el('section',{id:'usage','aria-labelledby':'tab-usage',class:'panel scroll-panel',hidden:'',role:'tabpanel'});$('#main').append(usageSection);
+const conversationUsageBtn=el('button',{id:'conversation-usage',class:'icon-button',type:'button','data-icon':'activity','aria-label':t('Ver uso desta conversa'),title:t('Ver uso desta conversa')});
 conversationUsageBtn.addEventListener('click',()=>openUsageForConversation(selected));
 $('.header-actions')?.insertBefore(conversationUsageBtn,$('#agent-info'));
 all('[data-tab]').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));

@@ -34,7 +34,7 @@ function formatBucketLabel(isoString, period) {
     if (period === '24h') {
       return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     }
-    return d.toLocaleDateString([], { day: '2-digit', month: '2-digit' });
+    return d.toLocaleDateString([], { day: '2-digit', month: '2-digit', timeZone: 'UTC' });
   } catch {
     return isoString;
   }
@@ -134,10 +134,14 @@ export function createUsageController({
 
   function setFilter(patch = {}) {
     const next = { ...state.filters, ...patch };
-    if (Object.hasOwn(patch, 'provider') && patch.provider !== state.filters.provider) {
+    if (Object.hasOwn(patch, 'period') && patch.period !== state.filters.period) {
+      next.provider = '';
+      next.model = '';
+    } else if (Object.hasOwn(patch, 'provider') && patch.provider !== state.filters.provider) {
       next.model = '';
     }
     state.filters = next;
+    state.data = null;
     state.conversations = [];
     return load({ force: true, append: false });
   }
@@ -147,6 +151,7 @@ export function createUsageController({
       ...state.filters,
       conversationId: conversationId || '',
     };
+    state.data = null;
     state.conversations = [];
     return load({ force: true, append: false });
   }
@@ -158,6 +163,7 @@ export function createUsageController({
       provider: '',
       model: '',
     };
+    state.data = null;
     state.conversations = [];
     return load({ force: true, append: false });
   }
@@ -296,28 +302,46 @@ export function renderUsagePanel(container, controller, options = {}) {
   convSelect.addEventListener('change', () => { void controller.setFilter({ conversationId: convSelect.value }); });
   filterBar.append(makeEl(doc, 'label', { class: 'usage-filter-field' }, makeEl(doc, 'span', { text: t('Conversa') }), convSelect));
 
-  // Provider filter — ONLY when provider data exists
+  // Provider filter — ONLY when provider data exists (or an active provider filter is set)
   const providers = data?.availableFilters?.providers || [];
-  if (providers.length > 0) {
+  if (providers.length > 0 || filters.provider) {
     const providerSelect = makeEl(doc, 'select', { id: 'usage-provider', 'aria-label': t('Provedor') });
     providerSelect.append(makeEl(doc, 'option', { value: '', text: t('Todos os provedores') }));
+    let hasSelectedProvider = !filters.provider;
     for (const p of providers) {
       const opt = makeEl(doc, 'option', { value: p, text: p });
-      if (filters.provider === p) opt.selected = true;
+      if (filters.provider === p) {
+        opt.selected = true;
+        hasSelectedProvider = true;
+      }
+      providerSelect.append(opt);
+    }
+    if (!hasSelectedProvider && filters.provider) {
+      const opt = makeEl(doc, 'option', { value: filters.provider, text: filters.provider });
+      opt.selected = true;
       providerSelect.append(opt);
     }
     providerSelect.addEventListener('change', () => { void controller.setFilter({ provider: providerSelect.value }); });
     filterBar.append(makeEl(doc, 'label', { class: 'usage-filter-field' }, makeEl(doc, 'span', { text: t('Provedor') }), providerSelect));
   }
 
-  // Model filter — ONLY when model data exists
+  // Model filter — ONLY when model data exists (or an active model filter is set)
   const models = data?.availableFilters?.models || [];
-  if (models.length > 0) {
+  if (models.length > 0 || filters.model) {
     const modelSelect = makeEl(doc, 'select', { id: 'usage-model', 'aria-label': t('Modelo') });
     modelSelect.append(makeEl(doc, 'option', { value: '', text: t('Todos os modelos') }));
+    let hasSelectedModel = !filters.model;
     for (const m of models) {
       const opt = makeEl(doc, 'option', { value: m, text: m });
-      if (filters.model === m) opt.selected = true;
+      if (filters.model === m) {
+        opt.selected = true;
+        hasSelectedModel = true;
+      }
+      modelSelect.append(opt);
+    }
+    if (!hasSelectedModel && filters.model) {
+      const opt = makeEl(doc, 'option', { value: filters.model, text: filters.model });
+      opt.selected = true;
       modelSelect.append(opt);
     }
     modelSelect.addEventListener('change', () => { void controller.setFilter({ model: modelSelect.value }); });
@@ -408,7 +432,7 @@ export function renderUsagePanel(container, controller, options = {}) {
     ),
     makeEl(doc, 'div', { class: 'usage-kpi-card' },
       makeEl(doc, 'span', { class: 'usage-kpi-label', text: t('Erros') }),
-      makeEl(doc, 'strong', { class: 'usage-kpi-value', text: String(summary.errorCount) }),
+      makeEl(doc, 'strong', { class: 'usage-kpi-value', text: String(summary.errorRuns ?? summary.errorCount ?? 0) }),
       makeEl(doc, 'small', { text: t('Anomalias: {count}', { count: String(data.meta?.totalAnomalies ?? data.anomalies.length) }) })
     )
   );

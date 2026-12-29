@@ -303,15 +303,20 @@ const server=http.createServer(async(req,res)=>{
     for(const c of state.channels||[])conversationLabels['channel:'+c.id]='#'+c.name;
     for(const th of state.messageThreads||[])conversationLabels[th.id]=th.title||th.id;
     const ledgerPath=resolveUsageLedgerPath(DATA,process.env);
-    return send(200,queryUsageDashboard(ledgerPath,{
-     period:url.searchParams.get('period'),
-     conversationId:url.searchParams.get('conversationId'),
-     provider:url.searchParams.get('provider'),
-     model:url.searchParams.get('model'),
-     limit:url.searchParams.get('limit'),
-     offset:url.searchParams.get('offset'),
-     conversationLabels,
-    }));
+    try{
+     return send(200,queryUsageDashboard(ledgerPath,{
+      period:url.searchParams.get('period'),
+      conversationId:url.searchParams.get('conversationId'),
+      provider:url.searchParams.get('provider'),
+      model:url.searchParams.get('model'),
+      limit:url.searchParams.get('limit'),
+      offset:url.searchParams.get('offset'),
+      conversationLabels,
+     }));
+    }catch(err){
+     if(err instanceof RangeError)return send(400,{error:err.message});
+     return send(500,{error:'Não foi possível ler o registro local de uso.'});
+    }
    }
    if(req.method!=='POST')return send(405,{error:'Método não permitido'});const b=await body(req);
    if(url.pathname==='/api/feedback/rate')return send(200,feedback.rate(b));
