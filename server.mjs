@@ -1,4 +1,4 @@
-import {createRecovery} from './recovery.mjs';
+import {createRecovery,markInterruptedOnBoot,markJobInterrupted,recordExecutedAction} from './recovery.mjs';
 import {createPublicAccess} from './public-access.mjs';
 import {previewMessageFile} from './file-preview.mjs';
 import {createRoutines,routineTools} from './routines.mjs';
@@ -37,9 +37,10 @@ const tokenFile=path.join(DATA,'device-token');
 if(!fs.existsSync(tokenFile))fs.writeFileSync(tokenFile,randomBytes(32).toString('hex'),{mode:0o600});
 const TOKEN=fs.readFileSync(tokenFile,'utf8').trim();
 const publicAccess=createPublicAccess({root:ROOT,bridgePort:PORT,bridgeToken:TOKEN,port:Number(process.env.CODEXBOT_PUBLIC_PORT||PORT+1)});
+const bootId=randomUUID();
 const stateFile=path.join(DATA,'state.json');
 let state=fs.existsSync(stateFile)?JSON.parse(fs.readFileSync(stateFile,'utf8')):{messages:[],jobs:[],routines:catalog.routines,exchanges:[],scheduleSlots:{}};
-for(const j of state.jobs)if(['running','waiting'].includes(j.status)){j.status='interrupted';j.error='O executor reiniciou; confira as ações já realizadas antes de tentar novamente.';}
+markInterruptedOnBoot(state);
 state.attachments??={};state.channels??=[];
 const persist=()=>atomic(stateFile,state);
 persist();
@@ -56,14 +57,14 @@ function message(agentId,role,text,extra={}){const job=state.jobs.find(j=>j.id==
 function reply(id,result){if(child?.stdin.writable)child.stdin.write(JSON.stringify({id,result})+'\n');}
 function rpc(method,params={}){return new Promise((resolve,reject)=>{if(!child?.stdin.writable)return reject(Error('Codex desconectado.'));const id=++rpcSeq,timer=setTimeout(()=>{requests.delete(id);reject(Error('Codex demorou para responder a '+method));},60000);requests.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n');});}
 function textOutput(text,success=true){return {success,contentItems:[{type:'inputText',text:typeof text==='string'?text:JSON.stringify(text)}]};}
-function enqueue(agentId,text,{from='user',parentJob=null,depth=0,routineId=null,attachments:attachmentIds=[],attachmentOwner='owner',a2a=null,conversationId=agentId,suppressUser=false}={}){
+function enqueue(agentId,text,{from='user',parentJob=null,depth=0,routineId=null,attachments:attachmentIds=[],attachmentOwner='owner',a2a=null,conversationId=agentId,suppressUser=false,resumedFromJobId=null,originalText=null}={}){
  if(recovery.busy)throw Error('Uma recuperação está em andamento. Aguarde antes de enviar outra mensagem.');
  if(!byAgent.has(agentId))throw Error('Agente desconhecido.');if(!Array.isArray(attachmentIds)||attachmentIds.length>10)throw Error('Use até 10 anexos por mensagem.');
  attachmentIds.forEach(id=>attachments.get(id,attachmentOwner));text=safeText(text|| (attachmentIds.length?'Analise os arquivos anexados.':''));
  if(state.jobs.filter(j=>['queued','running','waiting'].includes(j.status)).length>=40)throw Error('Fila cheia. Aguarde uma execução terminar.');
  if(depth>4)throw Error('Limite de quatro níveis de delegação atingido.');
- const job={id:randomUUID(),agentId,text,from,parentJob,depth,routineId,conversationId,attachmentIds,attachmentOwner,...(a2a?{a2a}:{}),status:'queued',createdAt:timestamp()};state.jobs.push(job);
- const historyText=routineId?'Executando rotina '+(state.routines.find(r=>r.id===routineId)?.name||from.replace(/^Rotina: /,'')||routineId)+'…':text;
+ const job={id:randomUUID(),agentId,text,from,parentJob,depth,routineId,conversationId,attachmentIds,attachmentOwner,...(a2a?{a2a}:{}),...(resumedFromJobId?{resumedFromJobId}:{}),...(originalText?{originalText}:{}),status:'queued',createdAt:timestamp()};state.jobs.push(job);
+ const historyText=resumedFromJobId?'Retomando execução interrompida…':routineId?'Executando rotina '+(state.routines.find(r=>r.id===routineId)?.name||from.replace(/^Rotina: /,'')||routineId)+'…':text;
  if(!suppressUser)message(agentId,from==='user'?'user':'system',historyText,{jobId:job.id,from,attachments:attachmentIds.map(id=>attachments.publicFile(attachments.get(id)))});persist();void pump();return job;
 }
 const failureMemory=createFailureMemory(ROOT);
@@ -84,7 +85,7 @@ async function handleRequest(x,executor=child){if(executor!==child)return;const 
  if(x.method==='item/tool/call'){
   try{const a=typeof p.arguments==='string'?JSON.parse(p.arguments):p.arguments||{};
    if(p.tool==='team_report_outcome'){if(!job||job.feedbackReview||typeof a.reason!=='string'||!a.reason.trim()||a.reason.length>2000||typeof a.retryable!=='boolean')throw Error('Resultado inválido.');job.reportedOutcome={reason:a.reason,retryable:a.retryable};persist();return respond(x.id,textOutput({recorded:true,instruction:'Encerre o turno. O servidor avaliará a próxima tentativa.'}));}
-   if(job&&!['team_list_routines','team_feedback_review','team_search_history','team_read_messages','team_list_agents'].includes(p.tool)&&!(p.tool==='team_browser'&&['screenshot','text','status'].includes(a.action))){job.possibleSideEffects=true;persist();}
+   if(job&&!['team_list_routines','team_feedback_review','team_search_history','team_read_messages','team_list_agents'].includes(p.tool)&&!(p.tool==='team_browser'&&['screenshot','text','status'].includes(a.action))){recordExecutedAction(job,{type:'tool',name:p.tool==='team_browser'?`team_browser:${a.action||''}`:p.tool,sideEffect:true},timestamp());persist();}
    if(p.tool==='team_feedback_review')return respond(x.id,textOutput(feedback.review(job,a)));
    if(job?.feedbackReview)throw Error('Esta revisão só pode usar team_feedback_review.');
    if(['team_list_routines','team_update_routine'].includes(p.tool))return respond(x.id,textOutput(routines.call(job,p.tool,a)));
@@ -120,7 +121,7 @@ function handleEvent(x){if(liveVoice.event(x))return;const p=x.params||{},agentI
   if(m){m.text=p.item.text||m.text;m.streaming=false;}else message(agentId,'assistant',p.item.text||'',{itemId:p.item.id,jobId:job.id});persist();
  }
  if(x.method==='item/completed'&&p.item&&((p.item.type==='commandExecution'&&Number.isInteger(p.item.exitCode)&&p.item.exitCode!==0)||(p.item.type==='mcpToolCall'&&p.item.error))){failureMemory.record({...job,error:p.item.type+' failed'+(p.item.exitCode!==undefined?' (exit '+p.item.exitCode+')':'')},{event:'tool:'+p.item.id});}
- if(x.method==='item/started'&&p.item?.type!=='agentMessage'){job.activity=p.item?.type||'working';if(['commandExecution','fileChange','mcpToolCall','computerUse','collabAgentToolCall'].includes(p.item?.type))job.possibleSideEffects=true;persist();}
+ if(x.method==='item/started'&&p.item?.type!=='agentMessage'){job.activity=p.item?.type||'working';if(['commandExecution','fileChange','mcpToolCall','computerUse','collabAgentToolCall'].includes(p.item?.type))recordExecutedAction(job,{type:'item',name:job.activity,sideEffect:true},timestamp());persist();}
  if(x.method==='error'){recordTurnError(job,p);failureMemory.record(job,{event:'transport'});persist();}
  if(x.method==='turn/started'&&job.voice){job.turnId=p.turn?.id;persist();}
  if(x.method==='turn/completed'&&job.voice){job.status='running';delete job.turnId;persist();return;}
@@ -136,7 +137,7 @@ async function connect(){if(ready)return;if(connectionPromise)return connectionP
   const log=fs.createWriteStream(path.join(DATA,'codex.log'),{flags:'a',mode:0o600});child.stderr.pipe(log);
   const executor=child;readline.createInterface({input:executor.stdout}).on('line',line=>{if(executor!==child)return;try{const x=JSON.parse(line);if(x.id!==undefined&&x.method)void handleRequest(x,executor).catch(e=>{connectionError=e.message;});else if(x.id!==undefined){const r=requests.get(x.id);if(r){clearTimeout(r.timer);requests.delete(x.id);x.error?r.reject(Error(x.error.message)):r.resolve(x.result);}}else handleEvent(x);}catch{}});
   child.on('error',e=>{connectionError=e.message;});
-  child.on('exit',()=>{ready=false;voiceResetPromise=Promise.resolve(liveVoice.reset());threads.clear();threadAgent.clear();pending.clear();for(const r of requests.values()){clearTimeout(r.timer);r.reject(Error('Codex encerrou.'));}requests.clear();for(const j of running.values()){j.status='interrupted';j.finishedAt=timestamp();delete j.resumeQueued;j.error='Codex desconectou. Revise antes de repetir.';failureMemory.record(j,{terminal:true,event:'disconnect'});}for(const m of state.messages)if(m.streaming)m.streaming=false;running.clear();persist();});
+  child.on('exit',()=>{ready=false;voiceResetPromise=Promise.resolve(liveVoice.reset());threads.clear();threadAgent.clear();pending.clear();for(const r of requests.values()){clearTimeout(r.timer);r.reject(Error('Codex encerrou.'));}requests.clear();const now=timestamp();for(const j of running.values()){markJobInterrupted(j,{reason:'executor_disconnect',error:'Codex desconectou. Revise antes de retomar.',now});failureMemory.record(j,{terminal:true,event:'disconnect'});}for(const m of state.messages)if(m.streaming)m.streaming=false;running.clear();persist();});
   await rpc('initialize',{clientInfo:{name:'codexbot',title:'Codexbot',version:'1.0.0'},capabilities:{experimentalApi:true}});
   child.stdin.write('{"method":"initialized"}\n');const result=await rpc('account/read',{});
   if(result.account?.type!=='chatgpt'){child.kill();throw Error('Entre no Codex com ChatGPT. Este executor não usa chave de API.');}
@@ -206,7 +207,7 @@ function decide(id,input){if(recovery.busy)throw Error('Uma recuperação está 
  else result={decision:input.approved?'accept':'decline'};
  const j=running.get(r.agentId);if(r.jobId&&j?.id!==r.jobId)throw Error('Pedido expirou.');if(j){r.response=result;j.resumeQueued=true;}else{reply(r.rpcId,result);pending.delete(id);}message(r.agentId,'system',input.approved?'Ação aprovada pelo usuário.':'Resposta registrada / ação não aprovada.');persist();void pump();
 }
-function snapshot(){return {timezone:state.timezone,messageThreads:state.messageThreads,feedback:feedback.publicState(),channels:state.channels,agents:catalog.agents,skills:catalog.skills.map(publicSkill),routines:state.routines,jobs:state.jobs.slice(-300),messages:state.messages.slice(-1500),exchanges:state.exchanges.slice(-200),approvals:[...pending.values()].filter(r=>!r.response).map(({rpcId,...r})=>r),connection:{ready,account,error:connectionError},site:SITE,remote:REMOTE};}
+function snapshot(){return {timezone:state.timezone,messageThreads:state.messageThreads,feedback:feedback.publicState(),channels:state.channels,agents:catalog.agents,skills:catalog.skills.map(publicSkill),routines:state.routines,jobs:state.jobs.slice(-300),messages:state.messages.slice(-1500),exchanges:state.exchanges.slice(-200),approvals:[...pending.values()].filter(r=>!r.response).map(({rpcId,...r})=>r),connection:{ready,account,error:connectionError,bootId},site:SITE,remote:REMOTE};}
 const voice=createVoice({root:ROOT});
 const liveVoice=createLiveVoice({rpc,begin:async agentId=>{
  if(recovery.busy)throw Error('Uma recuperação está em andamento. Aguarde.');
@@ -229,7 +230,7 @@ async function cancelJob(j){
  j.cancelRequested=true;persist();
  if(j.threadId&&j.turnId)await rpc('turn/interrupt',{threadId:j.threadId,turnId:j.turnId});
 }
-const recovery=createRecovery({state,agents:byAgent,persist,interrupt:cancelJob,restart:async()=>{
+const recovery=createRecovery({state,agents:byAgent,persist,interrupt:cancelJob,enqueue,restart:async()=>{
  const previous=child;
  if(previous&&previous.exitCode===null&&previous.signalCode===null){
   await new Promise((resolve,reject)=>{
@@ -307,6 +308,7 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/card-response'){const m=state.messages.find(m=>m.card?.id===b.cardId);if(!m||state.jobs.find(j=>j.id===m.jobId)?.a2a)throw Error('Card não encontrado.');if(m.card.response)return send(200,{ok:true,alreadySubmitted:true});const response=validateCardResponse(m.card,b);const action=m.card.actions.find(a=>a.id===response.actionId);const job=enqueue(m.agentId,'Resposta ao card “'+m.card.title+'”: '+action.label+'\n'+JSON.stringify(response.values,null,2),{conversationId:m.conversationId||m.agentId});m.card.response={...response,at:timestamp(),jobId:job.id};persist();return send(200,{ok:true,jobId:job.id});}
    if(url.pathname==='/api/recovery'){
     if(b.action==='preview')return send(200,recovery.preview(b));
+    if(b.action==='resume')return send(200,recovery.resume(b));
     if(b.action!=='recover')throw Error('Ação de recuperação inválida.');
     const result=await recovery.recover(b);void pump();return send(200,result);
    }

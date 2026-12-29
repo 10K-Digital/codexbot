@@ -56,3 +56,17 @@ test('a confirmed disconnect after admission is actionable on existing executor 
  jobs[1].createdAt='2026-10-19T12:02:00Z';assert.equal(chatJobPresentation(jobs,'a',{ready:false,error:null}).kind,'thinking');
  jobs[1].createdAt='2026-10-19T12:00:59Z';assert.equal(chatJobPresentation([...jobs,job('running',{agentId:'other'})],'a',{ready:false,error:null}).kind,'thinking');
 });
+
+test('restart-interrupted resumable job offers explicit resume action and clears once resumed',async()=>{
+ const interrupted=job('interrupted',{id:'j-restart',error:'O servidor reiniciou.',possibleSideEffects:true,interruption:{reason:'server_restart',possibleSideEffects:true,executedActionsCount:2,resumable:true}});
+ const view=chatJobPresentation([interrupted],'a');
+ assert.equal(view.kind,'interrupted');assert.equal(view.jobId,'j-restart');assert.equal(view.possibleSideEffects,true);
+ const resumed=[];
+ const row=render(view,{resume:v=>resumed.push(v.jobId)});
+ assert(row.content().includes('Execução interrompida por reinício.'));
+ assert(row.content().includes('Ações já realizadas não serão repetidas automaticamente'));
+ const resumeBtn=row.all('button').find(b=>b.text==='Retomar execução');
+ assert(resumeBtn);await resumeBtn.click();assert.deepEqual(resumed,['j-restart']);
+ const alreadyResumed={...interrupted,resumedByJobId:'j-next'};
+ assert.equal(chatJobPresentation([alreadyResumed],'a'),null);
+});
