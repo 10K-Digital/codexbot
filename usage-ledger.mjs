@@ -316,74 +316,75 @@ function isProcessAlive(pid) {
 }
 
 function tryBreakStaleLock(lockPath) {
-  const recoverPath = `${lockPath}.recover`;
-  let recoverFd = null;
+  let fd = null;
+  let stat;
+  let raw;
   try {
-    recoverFd = fs.openSync(recoverPath, 'wx', 0o600);
+    fd = fs.openSync(lockPath, 'r');
+    stat = fs.fstatSync(fd);
+    raw = fs.readFileSync(fd, 'utf8').trim();
   } catch {
-    // Another process is already checking/recovering the lock
+    return;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+
+  // Only consider locks older than LOCK_STALE_MS so a freshly acquired lock is never touched
+  if (Date.now() - stat.mtimeMs <= LOCK_STALE_MS) {
     return;
   }
+
+  const [pidStr] = raw.split(':');
+  const ownerPid = Number(pidStr);
+  // Never break a lock owned by a live process
+  if (Number.isInteger(ownerPid) && ownerPid > 0 && isProcessAlive(ownerPid)) {
+    return;
+  }
+
+  // Verify the path still points to the exact same inode before unlinking
   try {
-    let raw;
-    let stat;
-    try {
-      stat = fs.statSync(lockPath);
-      raw = fs.readFileSync(lockPath, 'utf8').trim();
-    } catch {
+    const currentStat = fs.lstatSync(lockPath);
+    if (currentStat.ino !== stat.ino || currentStat.dev !== stat.dev) {
       return;
     }
-    const [pidStr] = raw.split(':');
-    const ownerPid = Number(pidStr);
-    // Never break a lock owned by a live process
-    if (Number.isInteger(ownerPid) && ownerPid > 0 && isProcessAlive(ownerPid)) {
-      return;
-    }
-    // While we hold recoverPath, no other process can unlink lockPath and
-    // openSync('wx') cannot overwrite it, so unlinking a dead lock is race-free.
-    if ((Number.isInteger(ownerPid) && ownerPid > 0) || Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // ignore if already removed
-      }
-    }
-  } finally {
-    try { fs.closeSync(recoverFd); } catch { /* ignore */ }
-    try { fs.unlinkSync(recoverPath); } catch { /* ignore */ }
+    fs.unlinkSync(lockPath);
+  } catch {
+    // ignore if already removed
   }
 }
 
 function withFileLock(lockPath, fn) {
   const token = `${process.pid}:${crypto.randomUUID()}`;
-  let fd = null;
-  for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
-    try {
-      fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeFileSync(fd, token, 'utf8');
-      break;
-    } catch (err) {
-      if (fd !== null) {
-        try { fs.closeSync(fd); } catch { /* ignore */ }
-        fd = null;
+  const tmpPath = `${lockPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
+  let acquired = false;
+
+  // Populate temp file first so lockPath is never visible in an empty/partial state
+  fs.writeFileSync(tmpPath, token, { encoding: 'utf8', mode: 0o600 });
+  try {
+    for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
+      try {
+        fs.linkSync(tmpPath, lockPath);
+        acquired = true;
+        break;
+      } catch (err) {
+        if (!err || err.code !== 'EEXIST') throw err;
+        tryBreakStaleLock(lockPath);
+        const sab = new SharedArrayBuffer(4);
+        Atomics.wait(new Int32Array(sab), 0, 0, 5);
       }
-      if (!err || err.code !== 'EEXIST') throw err;
-      tryBreakStaleLock(lockPath);
-      const sab = new SharedArrayBuffer(4);
-      Atomics.wait(new Int32Array(sab), 0, 0, 5);
     }
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
   }
-  if (fd === null) {
+
+  if (!acquired) {
     throw new Error(`Timed out acquiring usage ledger lock: ${lockPath}`);
   }
   try {
     return fn();
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
-    }
     try {
       // Only unlink if we still own the lock
       const current = fs.readFileSync(lockPath, 'utf8').trim();
