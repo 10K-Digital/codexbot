@@ -6,7 +6,7 @@ Base local em origin/main, af009b3. Revisão defensiva de código e testes locai
 
 Em imported-skills.mjs, a expansão de uma referência legada montava o resultado antes de verificar seu comprimento. Agora a rotina aplica trim uma vez e desconta o primeiro marcador do tamanho previsto antes da substituição. Evita trabalho para entradas rejeitadas. A leitura do arquivo original continua integral. Nenhum ganho de memória foi quantificado.
 
-O teste em tests/imported-skills.test.mjs aceita 100.000 unidades UTF-16 e rejeita 100.001, preservando espaços internos, dólares literais e o segundo marcador.
+O teste em tests/imported-skills.test.mjs aceita 100.000 unidades UTF-16 e rejeita 100.001, removendo espaços nas extremidades e preservando dólares literais e o segundo marcador.
 
 ## Pendências de decisão do Felipe
 
