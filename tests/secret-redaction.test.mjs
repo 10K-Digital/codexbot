@@ -641,3 +641,14 @@ test('handles line-by-line prefixed/space-separated stream PEMs and truncated pr
   assert.ok(!out3.includes('MIIEFakeJsonTrunc2'));
   assert.ok(out3.includes('[REDACTED:private-key]'));
 });
+
+test('isPemBodyLine stays strictly linear on 5000-char adversarial non-matching line under prefixed PEM header', () => {
+  const beginPriv = '-----BEGIN ' + 'PRIVATE KEY-----';
+  const adversarial = `[stderr] ${beginPriv}\n${'A'.repeat(5000)}!\n`;
+  const start = performance.now();
+  const out = redactText(adversarial);
+  const elapsedMs = performance.now() - start;
+
+  assert.ok(out.includes('[REDACTED:private-key]'));
+  assert.ok(elapsedMs < 100, `Expected linear-time PEM body check (<100ms), took ${elapsedMs.toFixed(1)}ms`);
+});

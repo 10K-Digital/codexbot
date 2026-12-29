@@ -227,7 +227,7 @@ function isPemBodyLine(trimmedLine, linePrefix = '') {
   if (linePrefix) {
     if (candidate.startsWith(linePrefix)) {
       candidate = candidate.slice(linePrefix.length).trim();
-    } else if (candidate.length > 0 && !/^(?:[A-Za-z0-9+/=]{12,}\s*)+$/.test(candidate)) {
+    } else if (candidate.length > 0 && !/^[A-Za-z0-9+/=]{12,}(?:\s+[A-Za-z0-9+/=]{12,})*\s*$/.test(candidate)) {
       return false;
     }
   }
