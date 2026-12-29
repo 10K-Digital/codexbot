@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 export const SCHEMA_VERSION = 1;
 
@@ -10,8 +11,7 @@ const MAX_ROTATED_FILES_LIMIT = 1000;
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES = 5;
 const DEFAULT_BUCKET_MS = 60 * 60 * 1000;
-const LOCK_STALE_MS = 30_000;
-const LOCK_RETRY_LIMIT = 200;
+const LOCK_BUSY_TIMEOUT_MS = 5000;
 
 // Strict identifier format: no whitespace, prose, or control characters
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._:@/-]+$/;
@@ -308,113 +308,29 @@ export function readUsageLedger(filePath, options = {}) {
   return withFileLock(lockPath, () => readUsageLedgerUnlocked(resolved, options));
 }
 
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && err.code === 'EPERM');
-  }
-}
-
-function readLockMeta(filePath) {
-  let fd = null;
-  try {
-    fd = fs.openSync(filePath, 'r');
-    const stat = fs.fstatSync(fd);
-    const raw = fs.readFileSync(fd, 'utf8').trim();
-    const [pidStr] = raw.split(':');
-    const ownerPid = Number(pidStr);
-    return { stat, raw, ownerPid };
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-    }
-  }
-}
-
-function isStaleLockMeta(meta, nowMs = Date.now()) {
-  if (!meta) return false;
-  if (nowMs - meta.stat.mtimeMs <= LOCK_STALE_MS) return false;
-  if (Number.isInteger(meta.ownerPid) && meta.ownerPid > 0 && isProcessAlive(meta.ownerPid)) {
-    return false;
-  }
-  return true;
-}
-
-function tryBreakStaleLock(lockPath) {
-  const meta = readLockMeta(lockPath);
-  if (!isStaleLockMeta(meta)) return;
-
-  // Serialize recovery strictly per stale (dev, ino) across all time.
-  // Because no contender ever unlinks another contender's marker and the marker
-  // is unique to the stale inode, at most one contender can ever unlink it.
-  const recoverPath = `${lockPath}.recover.${meta.stat.dev}.${meta.stat.ino}`;
-  let recoverFd = null;
-  try {
-    recoverFd = fs.openSync(recoverPath, 'wx', 0o600);
-  } catch {
-    return;
-  }
-
-  try {
-    const freshMeta = readLockMeta(lockPath);
-    if (!isStaleLockMeta(freshMeta)) return;
-    if (freshMeta.stat.ino !== meta.stat.ino || freshMeta.stat.dev !== meta.stat.dev) return;
-    const cur = fs.lstatSync(lockPath);
-    if (cur.ino === meta.stat.ino && cur.dev === meta.stat.dev) {
-      fs.unlinkSync(lockPath);
-    }
-  } catch {
-    // ignore if already removed
-  } finally {
-    try { fs.closeSync(recoverFd); } catch { /* ignore */ }
-    try { fs.unlinkSync(recoverPath); } catch { /* ignore */ }
-  }
-}
-
+/**
+ * Serializes cross-process and cross-writer access using OS-kernel-enforced
+ * SQLite RESERVED locking (`BEGIN IMMEDIATE`), which is automatically released
+ * by the kernel if a process crashes or is SIGKILLed.
+ */
 function withFileLock(lockPath, fn) {
-  const token = `${process.pid}:${crypto.randomUUID()}`;
-  const tmpPath = `${lockPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
-  let acquired = false;
-
-  // Populate temp file first so lockPath is never visible in an empty/partial state
-  fs.writeFileSync(tmpPath, token, { encoding: 'utf8', mode: 0o600 });
+  const db = new DatabaseSync(lockPath);
   try {
-    for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
-      try {
-        fs.linkSync(tmpPath, lockPath);
-        acquired = true;
-        break;
-      } catch (err) {
-        if (!err || err.code !== 'EEXIST') throw err;
-        tryBreakStaleLock(lockPath);
-        const sab = new SharedArrayBuffer(4);
-        Atomics.wait(new Int32Array(sab), 0, 0, 5);
-      }
+    if (process.platform !== 'win32' && fs.existsSync(lockPath)) {
+      fs.chmodSync(lockPath, 0o600);
     }
-  } finally {
-    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-  }
-
-  if (!acquired) {
-    throw new Error(`Timed out acquiring usage ledger lock: ${lockPath}`);
-  }
-  try {
-    return fn();
-  } finally {
+    db.exec(`PRAGMA busy_timeout = ${LOCK_BUSY_TIMEOUT_MS};`);
+    db.exec('BEGIN IMMEDIATE;');
     try {
-      // Only unlink if we still own the lock
-      const current = fs.readFileSync(lockPath, 'utf8').trim();
-      if (current === token) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch {
-      // ignore
+      const result = fn();
+      db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw err;
     }
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
   }
 }
 

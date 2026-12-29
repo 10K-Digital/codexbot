@@ -487,44 +487,21 @@ test('regression: missing cachedInputTokens, total-only pricing, duration baseli
     // w1 must see id-002 even though inode/size/ms may match
     const dupCheck = w1.record({ eventId: 'id-002', timestamp: '2026-12-29T10:00:01.000Z', model: 'm1', inputTokens: 10, outputTokens: 5, durationMs: 100 });
     assert.equal(dupCheck.duplicate, true);
-
-    // Orphaned stale lock from a dead PID must be recovered cleanly
-    const staleLedgerPath = path.join(dir, 'stale-lock.jsonl');
-    const staleLockPath = `${staleLedgerPath}.lock`;
-    fs.writeFileSync(staleLockPath, '999999:dead-token', { mode: 0o600 });
-    const pastTime = new Date(Date.now() - 60_000);
-    fs.utimesSync(staleLockPath, pastTime, pastTime);
-    const staleLedger = createUsageLedger({ filePath: staleLedgerPath });
-    const recAfterStale = staleLedger.record({
-      eventId: 'after-stale-1',
-      timestamp: '2026-12-29T10:05:00.000Z',
-      model: 'm1',
-      inputTokens: 10,
-      outputTokens: 5,
-      durationMs: 100,
-    });
-    assert.equal(recAfterStale.recorded, true);
-    assert.equal(fs.existsSync(staleLockPath), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('concurrent stale-lock recovery preserves mutual exclusion and idempotency across processes', async () => {
+test('concurrent multi-process writes preserve mutual exclusion and idempotency without orphaned locks', async () => {
   const dir = makeTempDir();
   try {
-    const ledgerPath = path.join(dir, 'concurrent-stale.jsonl');
-    const lockPath = `${ledgerPath}.lock`;
-    fs.writeFileSync(lockPath, '999999:dead-token', { mode: 0o600 });
-    const pastTime = new Date(Date.now() - 60_000);
-    fs.utimesSync(lockPath, pastTime, pastTime);
-
+    const ledgerPath = path.join(dir, 'concurrent.jsonl');
     const moduleUrl = new URL('../usage-ledger.mjs', import.meta.url).href;
     const workerScript = `
       import { createUsageLedger } from ${JSON.stringify(moduleUrl)};
       const ledger = createUsageLedger({ filePath: ${JSON.stringify(ledgerPath)} });
       const res = ledger.record({
-        eventId: 'shared-after-stale',
+        eventId: 'shared-concurrent-event',
         timestamp: '2026-12-29T10:10:00.000Z',
         model: 'm1',
         routine: 'r1',
@@ -553,7 +530,6 @@ test('concurrent stale-lock recovery preserves mutual exclusion and idempotency 
     const results = await Promise.all([runWorker(), runWorker()]);
     assert.equal(results.filter((r) => r.recorded).length, 1);
     assert.equal(results.filter((r) => r.duplicate).length, 1);
-    assert.equal(fs.existsSync(lockPath), false);
 
     const { events, stats } = readUsageLedger(ledgerPath);
     assert.equal(events.length, 1);
