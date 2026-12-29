@@ -158,7 +158,7 @@ export function createSkillPreviewLoader(fetchSkill) {
   let seq = 0;
 
   function getState(id) {
-    return cache.get(id) || { status: 'idle', data: null, error: '', hash: null };
+    return cache.get(id) || { status: 'idle', data: null, error: '', hash: null, requestedHash: null };
   }
 
   function invalidate(id) {
@@ -176,7 +176,7 @@ export function createSkillPreviewLoader(fetchSkill) {
 
   async function load(skill, { force = false } = {}) {
     if (!skill || !skill.id) {
-      return { status: 'error', data: null, error: 'Skill inválida.', hash: null };
+      return { status: 'error', data: null, error: 'Skill inválida.', hash: null, requestedHash: null };
     }
     if (skill.native || skill.canRead === false) {
       const state = {
@@ -184,6 +184,7 @@ export function createSkillPreviewLoader(fetchSkill) {
         data: null,
         error: 'As instruções de skills nativas são gerenciadas pelo sistema.',
         hash: null,
+        requestedHash: null,
       };
       cache.set(skill.id, state);
       return state;
@@ -191,7 +192,7 @@ export function createSkillPreviewLoader(fetchSkill) {
 
     const expectedHash = skill.contentHash ?? null;
     const existing = cache.get(skill.id);
-    if (!force && existing?.status === 'ready' && existing.hash === expectedHash) {
+    if (!force && existing?.status === 'ready' && (existing.hash === expectedHash || existing.requestedHash === expectedHash)) {
       return existing;
     }
     const activeFlight = inFlight.get(skill.id);
@@ -201,32 +202,34 @@ export function createSkillPreviewLoader(fetchSkill) {
 
     const requestId = ++seq;
     latestRequest.set(skill.id, requestId);
-    cache.set(skill.id, { status: 'loading', data: existing?.data || null, error: '', hash: expectedHash });
+    cache.set(skill.id, { status: 'loading', data: existing?.data || null, error: '', hash: expectedHash, requestedHash: expectedHash });
 
     const promise = Promise.resolve()
       .then(() => fetchSkill(skill.id))
       .then(data => {
         if (latestRequest.get(skill.id) !== requestId) {
-          return cache.get(skill.id) || { status: 'idle', data: null, error: '', hash: null };
+          return cache.get(skill.id) || { status: 'idle', data: null, error: '', hash: null, requestedHash: null };
         }
         const next = {
           status: 'ready',
           data,
           error: '',
           hash: data?.contentHash ?? expectedHash,
+          requestedHash: expectedHash,
         };
         cache.set(skill.id, next);
         return next;
       })
       .catch(err => {
         if (latestRequest.get(skill.id) !== requestId) {
-          return cache.get(skill.id) || { status: 'idle', data: null, error: '', hash: null };
+          return cache.get(skill.id) || { status: 'idle', data: null, error: '', hash: null, requestedHash: null };
         }
         const next = {
           status: 'error',
           data: null,
           error: err?.message || 'Não foi possível carregar as instruções da skill.',
           hash: expectedHash,
+          requestedHash: expectedHash,
         };
         cache.set(skill.id, next);
         return next;

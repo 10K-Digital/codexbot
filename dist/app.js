@@ -226,10 +226,10 @@ function renderSkillResults(container){
    if(skillUI.expanded.has(s.id)){skillUI.expanded.delete(s.id);renderSkillResults(container);return;}
    skillUI.expanded.add(s.id);renderSkillResults(container);
    await skillPreviewLoader.load(s);
-   if(tab==='skills'&&container.isConnected)renderSkillResults(container);
+   const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);
   }));
   actions.append(button(t('Editar skill'),async()=>{
-   const loaded=await skillPreviewLoader.load(s);
+   const loaded=await skillPreviewLoader.load(s,{force:true});
    if(loaded.status==='ready'&&loaded.data)editSkill(loaded.data);
    else toast(t(loaded.error||'Não foi possível carregar as instruções da skill.'));
   }));
@@ -239,18 +239,19 @@ function renderSkillResults(container){
    const previewBox=el('div',{class:'skill-preview'});
    const expectedHash=s.contentHash??null;
    let st=skillPreviewLoader.getState(s.id);
-   if(st.status==='idle'||(st.status==='ready'&&st.hash!==expectedHash)){
+   if(st.status==='idle'||(st.status==='ready'&&st.hash!==expectedHash&&st.requestedHash!==expectedHash)){
     previewBox.setAttribute('aria-busy','true');
     previewBox.append(el('p',{class:'muted'},t('Carregando instruções...')));
-    void skillPreviewLoader.load(s).then(()=>{if(tab==='skills'&&container.isConnected)renderSkillResults(container);});
+    void skillPreviewLoader.load(s).then(()=>{const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);});
    }else if(st.status==='loading'){
     previewBox.setAttribute('aria-busy','true');
     previewBox.append(el('p',{class:'muted'},t('Carregando instruções...')));
+    void skillPreviewLoader.load(s).then(()=>{const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);});
    }else if(st.status==='error'){
     previewBox.append(el('p',{class:'skill-error',role:'alert'},t(st.error||'Não foi possível carregar as instruções da skill.')),button(t('Tentar novamente'),async()=>{
      renderSkillResults(container);
      await skillPreviewLoader.load(s,{force:true});
-     if(tab==='skills'&&container.isConnected)renderSkillResults(container);
+     const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);
     }));
    }else if(st.status==='ready'&&st.data){
     const preview=buildSkillPreview(st.data.instructions);

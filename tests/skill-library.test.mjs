@@ -296,3 +296,22 @@ test('server.mjs exposes /skill-library.mjs in static allowlist for browser impo
   const serverSource = fs.readFileSync(path.join(process.cwd(), 'server.mjs'), 'utf8');
   assert.match(serverSource, /'\/skill-library\.mjs'\s*:\s*'skill-library\.mjs'/);
 });
+
+test('createSkillPreviewLoader tracks requestedHash to avoid reload loops when API returns a newer hash', async () => {
+  let calls = 0;
+  const loader = createSkillPreviewLoader(async id => {
+    calls += 1;
+    return { id, instructions: 'Atualizado no disco', contentHash: 'h-new' };
+  });
+
+  const catalogSkill = { id: 's1', native: false, contentHash: 'h-old' };
+  const first = await loader.load(catalogSkill);
+  assert.equal(calls, 1);
+  assert.equal(first.hash, 'h-new');
+  assert.equal(first.requestedHash, 'h-old');
+
+  // Re-loading with the same stale catalog entry reuses cache without looping
+  const second = await loader.load(catalogSkill);
+  assert.equal(calls, 1);
+  assert.equal(second.data.instructions, 'Atualizado no disco');
+});
