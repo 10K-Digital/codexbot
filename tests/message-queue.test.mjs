@@ -403,3 +403,41 @@ test('ignores historical failures from before queue creation and rolls back paus
  assert.throws(()=>queue.clear('agent-a'),/DiskFull/);
  assert.equal(queue.get('agent-a').items.length,1);
 });
+
+test('newly opened tab respects active sending and editing leases on initial load and renews editing lease',()=>{
+ let clock=10000;
+ const storage=memoryStorage();
+ const ids=makeIds();
+ const tab1=createMessageQueue({storage,idGenerator:ids,now:()=>clock});
+
+ const item1=tab1.enqueue('agent-a',{text:'Active send'});
+ const item2=tab1.enqueue('agent-b',{text:'Active edit'});
+
+ // Tab 1 starts sending item1 and editing item2
+ void tab1.dispatchNext('agent-a',()=>new Promise(()=>{}),{jobs:[],connected:true,ready:true});
+ tab1.setEditing('agent-b',item2.id);
+
+ // Tab 2 opens while both leases are still valid
+ clock+=5000;
+ const tab2=createMessageQueue({storage,idGenerator:ids,now:()=>clock});
+
+ const qA=tab2.get('agent-a');
+ assert.equal(qA.paused,false);
+ assert.equal(qA.items[0].id,item1.id);
+ assert.equal(qA.items[0].status,'sending');
+ assert.equal(tab2.canDispatchNext('agent-a',{jobs:[],connected:true,ready:true}),false);
+
+ const qB=tab2.get('agent-b');
+ assert.equal(qB.editingItemId,item2.id);
+ assert.equal(tab2.canDispatchNext('agent-b',{jobs:[],connected:true,ready:true}),false);
+
+ // Tab 2 clearing editing must not clobber Tab 1's active editing lease
+ assert.equal(tab2.setEditing('agent-b',null),false);
+ assert.equal(tab2.get('agent-b').editingItemId,item2.id);
+
+ // Advance 40s (past half of 60s TTL) and renew from Tab 1 -> lease stays valid past original 60s
+ clock+=40000;
+ assert.equal(tab1.renewEditing('agent-b',item2.id),true);
+ clock+=30000; // total 75s since initial setEditing, 30s since renewal
+ assert.equal(tab2.canDispatchNext('agent-b',{jobs:[],connected:true,ready:true}),false);
+});

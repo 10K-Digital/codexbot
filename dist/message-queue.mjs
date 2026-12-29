@@ -56,7 +56,7 @@ function sanitizeStoredQueue(raw,{isInitialLoad=false,nowMs=Date.now(),tabId=''}
   const isSending=item.status==='sending';
   const claimOwner=typeof item.claimOwner==='string'&&item.claimOwner?item.claimOwner:null;
   const claimUntil=Number(item.claimUntil)||0;
-  const activeClaim=!isInitialLoad&&isSending&&claimOwner&&claimUntil>nowMs;
+  const activeClaim=isSending&&claimOwner&&claimUntil>nowMs;
   if(isSending&&!activeClaim)hadStaleInFlight=true;
   const status=activeClaim?'sending':'pending';
   if(activeClaim)next.inFlightId=item.id;
@@ -83,7 +83,7 @@ function sanitizeStoredQueue(raw,{isInitialLoad=false,nowMs=Date.now(),tabId=''}
    next.pauseDetail=typeof raw.pauseDetail==='string'&&raw.pauseDetail?raw.pauseDetail:null;
   }
   const editingUntil=Number(raw.editingUntil)||0;
-  if(!isInitialLoad&&typeof raw.editingItemId==='string'&&raw.editingItemId&&editingUntil>nowMs&&next.items.some(i=>i.id===raw.editingItemId)){
+  if(typeof raw.editingItemId==='string'&&raw.editingItemId&&editingUntil>nowMs&&next.items.some(i=>i.id===raw.editingItemId)){
    next.editingItemId=raw.editingItemId;
    next.editingOwner=typeof raw.editingOwner==='string'?raw.editingOwner:null;
    next.editingUntil=editingUntil;
@@ -321,6 +321,7 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
    const q=queues.get(conversationId);
    if(!q)return false;
    if(!itemId){
+    if(q.editingOwner&&q.editingOwner!==tabId)return false;
     q.editingItemId=null;
     q.editingOwner=null;
     q.editingUntil=0;
@@ -333,6 +334,20 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
    q.editingUntil=now()+EDIT_TTL_MS;
    return true;
   });
+ }
+
+ function renewEditing(conversationId,itemId){
+  if(!conversationId||!itemId)return false;
+  loadFromStorage(false);
+  const q=queues.get(conversationId);
+  if(!q)return false;
+  const item=q.items.find(x=>x.id===itemId);
+  if(!item||item.status==='sending')return false;
+  const nowMs=now();
+  if(q.editingItemId===itemId&&q.editingOwner===tabId&&q.editingUntil-nowMs>EDIT_TTL_MS/2){
+   return true;
+  }
+  return setEditing(conversationId,itemId);
  }
 
  function move(conversationId,itemId,direction){
@@ -548,6 +563,7 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
   enqueue,
   edit,
   setEditing,
+  renewEditing,
   move,
   remove,
   pause,

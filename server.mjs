@@ -325,11 +325,12 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/threads')return send(201,messageThreads.create(b.messageId));
    if(url.pathname==='/api/send'){const branch=b.threadId?messageThreads.get(b.threadId):null;if(b.threadId&&!branch)throw Error('Thread desconhecida.');if(branch){if(branch.baseConversationId.startsWith('channel:'))b.channelId=branch.baseConversationId.slice(8);else b.agentId=branch.baseConversationId;}const channel=b.channelId?state.channels.find(c=>c.id===b.channelId):null;if(b.channelId&&!channel)throw Error('Canal não encontrado.');
     const pool=channel?catalog.agents.filter(a=>channel.members.includes(a.id)):catalog.agents;const defaults=channel?channel.members:[b.agentId];const targets=resolveTargets(b.text||'',pool,defaults);
-    if(!targets.length)throw Error('Adicione um agente ao canal para enviar mensagens.');if(targets.some(id=>!byAgent.has(id)))throw Error('Agente desconhecido.');if(state.jobs.filter(j=>['queued','running','waiting'].includes(j.status)).length+targets.length>40)throw Error('Fila cheia.');
+    if(!targets.length)throw Error('Adicione um agente ao canal para enviar mensagens.');if(targets.some(id=>!byAgent.has(id)))throw Error('Agente desconhecido.');
     const conversationId=branch?.id||(channel?'channel:'+channel.id:b.agentId);
     const clientMessageId=typeof b.clientMessageId==='string'&&b.clientMessageId.trim()&&b.clientMessageId.length<=128?b.clientMessageId.trim():'';
     const idemKey=clientMessageId?conversationId+':'+clientMessageId:'';
     if(idemKey&&sendIdempotency.has(idemKey))return send(202,sendIdempotency.get(idemKey));
+    if(state.jobs.filter(j=>['queued','running','waiting'].includes(j.status)).length+targets.length>40)throw Error('Fila cheia.');
     const jobs=targets.map((id,i)=>enqueue(id,b.text,{attachments:b.attachments||[],conversationId,suppressUser:i>0}));
     const responsePayload={jobId:jobs[0].id,jobIds:jobs.map(j=>j.id)};
     if(idemKey)rememberSendIdempotency(idemKey,responsePayload);
