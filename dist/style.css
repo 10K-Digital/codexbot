@@ -175,7 +175,43 @@ body.browser-fullscreen-open{overflow:hidden}
 .approval .actions{align-items:center}.approval .actions>a{display:inline-flex;text-decoration:none}.approval select{width:100%;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg)}.approval label{display:grid;gap:8px}.approval input:not([type=checkbox]){width:100%;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg)}.approval .form-error:empty{display:none}
 
 .file-preview-content{display:grid;gap:16px;min-width:0}.file-preview-text{max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}.file-preview-image{max-width:100%;max-height:65vh;object-fit:contain}.file-preview-link{cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.file-preview-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.attachment-card progress{width:100%;height:6px;accent-color:var(--accent,#28664d)}
+.attachment-status-error{border-color:var(--danger,#b94141)}
+.attachment-error{margin:0;font-size:12px;color:var(--danger,#b94141)}
+.attachment-actions{display:flex;gap:6px;flex-wrap:wrap}
+.attachment-card:focus-visible,.file-preview-link:focus-visible,.file-preview-text:focus-visible{outline:2px solid var(--accent,#28664d);outline-offset:2px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 
 button.danger{color:var(--danger,#b94141);border:1px solid currentColor;background:transparent}button.danger:hover{background:color-mix(in srgb,var(--danger,#b94141) 10%,transparent)}
 
 .public-access-settings{padding-bottom:24px;margin-bottom:24px;border-bottom:1px solid var(--border,#394150)}.public-access-settings input:not([type=checkbox]){display:block;box-sizing:border-box;width:100%;margin:6px 0 16px}.public-access-settings details{margin:16px 0}.public-access-settings summary{cursor:pointer;margin-bottom:12px}.public-access-settings button{margin:8px 8px 0 0}.public-enable{display:flex;align-items:center;gap:10px;margin:16px 0}
+
+.chat-search{flex-shrink:0;display:flex;align-items:center;gap:8px;padding:8px 26px;border-bottom:1px solid var(--border);background:var(--surface)}
+.chat-search>span[data-icon]{color:var(--muted);display:flex;align-items:center}
+.chat-search>span[data-icon] svg{width:16px;height:16px}
+.chat-search input{min-width:0;flex:1;background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:7px 11px;font-size:13px;color:var(--fg)}
+.chat-search input:focus{border-color:var(--accent);outline:none}
+.chat-search-status{font-size:12px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.chat-search-actions{display:flex;align-items:center;gap:2px}
+.chat-search-actions .icon-button{width:32px;height:32px;padding:6px;border-radius:8px}
+.chat-search-actions .icon-button svg{width:15px;height:15px}
+.message.search-match .message-content{box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent);border-radius:12px}
+.message.search-match-active .message-content{box-shadow:0 0 0 2px var(--accent);background:color-mix(in srgb,var(--accent-soft) 55%,transparent);border-radius:12px}
+@media(max-width:760px){.chat-search{padding:8px 14px;gap:6px}.chat-search input{font-size:16px}.chat-search-actions .icon-button{width:38px;height:38px}}
+
+.skill-toolbar{display:grid;gap:10px;margin:16px 0}
+.skill-search{width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--fg);font-size:14px}
+.skill-filters{display:flex;flex-wrap:wrap;gap:6px}
+.skill-chip{padding:6px 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--fg);font-size:12px;min-height:32px}
+.skill-chip.active{background:var(--accent-soft);border-color:var(--accent);font-weight:600}
+.skill-card-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.skill-card-head h3{margin:0}
+.skill-badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--subtle);color:var(--muted)}
+.skill-badge.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.skill-badge.warning{background:color-mix(in srgb,var(--danger,#b94141) 14%,transparent);color:var(--danger,#b94141);font-weight:600}
+.skill-summary,.skill-dup-note,.skill-preview-meta{font-size:12px;margin:8px 0}
+.skill-preview{margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
+.skill-preview pre{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
+.skill-error{color:var(--danger,#b94141);font-size:13px;margin:8px 0}
+.skill-error:empty{display:none}
