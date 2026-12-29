@@ -144,7 +144,7 @@ test('explainIssue and validation provide friendly explanations for configuratio
  assert.equal(report.validation.valid,false);
  const codes=new Set(report.validation.errors.map(e=>e.code));
  assert.ok(codes.has('INVALID_CRON'));
- assert.ok(codes.has('IMPOSSIBLE_CALENDAR_CRON'));
+ assert.ok(codes.has('IMPOSSIBLE_CALENDAR_DATE'));
  assert.ok(codes.has('INVALID_TIMEZONE'));
  for(const err of report.validation.errors){
   assert.ok(err.title.length>0);
@@ -306,6 +306,63 @@ function makeFakeDom(){
  return {el,button,t};
 }
 
+test('previewSchedule respects exact windowHours, populates localSlot, and maps burst windows accurately',()=>{
+ const state=sampleState();
+ const service=createRoutinePreviewService({getState:()=>state});
+ const report=service.previewSchedule({from:BASE_TIME,hours:24,burstWindowMinutes:5,burstThreshold:3});
+ assert.equal(report.window.durationHours,24);
+ assert.ok(report.upcomingRuns[0].routineLocalSlot);
+ assert.ok(report.overlaps.burstWindowCount>=1);
+ assert.ok(report.overlaps.burstWindows[0].count>=3);
+ assert.notEqual(report.overlaps.burstWindows[0].start,report.overlaps.burstWindows[0].end);
+});
+
+test('previewChange normalizes persisted cron and dispatchedAt on reschedule and populates fromAt/toAt',()=>{
+ const state={
+  timezone:'America/Sao_Paulo',
+  routines:[
+   {
+    id:'r-persisted',
+    name:'Com Cron Persistido',
+    agentId:'general-manager',
+    enabled:true,
+    timezone:'America/Sao_Paulo',
+    cron:'0 9 * * 1-5',
+    schedule:{kind:'weekly',days:[1,2,3,4,5],hours:[9],minute:0},
+    prompt:'ok'
+   },
+   {
+    id:'r-dispatched-once',
+    name:'Única Já Disparada',
+    agentId:'general-manager',
+    enabled:true,
+    timezone:'America/Sao_Paulo',
+    dispatchedAt:'2026-06-14T12:00:00.000Z',
+    schedule:{kind:'once',at:'2026-06-14T12:00:00.000Z'},
+    prompt:'ok'
+   }
+  ],
+  jobs:[]
+ };
+ const service=createRoutinePreviewService({getState:()=>state});
+ const res=service.previewChange({
+  ...state.routines[0],
+  schedule:{kind:'weekly',days:[1,2,3,4,5],hours:[11],minute:0}
+ },{from:BASE_TIME,hours:48});
+ assert.ok(res.diff.shifted.length>=2);
+ assert.equal(res.diff.shifted[0].deltaMinutes,120);
+ assert.ok(res.diff.shifted[0].fromAt);
+ assert.ok(res.diff.shifted[0].toAt);
+ assert.equal(res.truncated,false);
+
+ // Rescheduling a previously dispatched once routine should preview the new run
+ const onceRes=service.previewChange({
+  ...state.routines[1],
+  schedule:{kind:'once',at:'2026-06-15T15:00:00.000Z'}
+ },{from:BASE_TIME,hours:48});
+ assert.equal(onceRes.upcomingRuns.length,1);
+});
+
 test('UI integration: createRoutinePreviewPanel and attachRoutineEditorPreview render runs, conflicts, outage, and diffs',async()=>{
  const state=sampleState();
  const service=createRoutinePreviewService({getState:()=>state});
@@ -364,14 +421,14 @@ test('UI integration: createRoutinePreviewPanel and attachRoutineEditorPreview r
 
  const editorPreview=attachRoutineEditorPreview(fakeEditor,{
   routine:state.routines[1],
-  routines:state.routines,
-  jobs:state.jobs,
   timezone:'America/Sao_Paulo',
   el,
   t,
-  client
+  client,
+  debounceMs:0
  });
  await editorPreview._ready;
+ await editorPreview._update(true);
  const editorText=editorPreview.textContent;
  assert.match(editorText,/Mudanças de horário \(antes vs\. depois\)/);
  assert.match(editorText,/\+60 min/);

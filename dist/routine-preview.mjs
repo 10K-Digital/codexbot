@@ -3,6 +3,14 @@ import {detectedTimezone,localToInstant,validTimezone} from './timezone.mjs';
 
 export const DEFAULT_PREVIEW_TIMEZONE='America/Sao_Paulo';
 
+export function createApiPreviewClient(apiFn){
+ return {
+  previewSchedule:opts=>apiFn('routines/preview',opts),
+  previewChange:(candidate,opts)=>apiFn('routines/preview/change',{candidate,...opts}),
+  previewOutage:opts=>apiFn('routines/preview/outage',opts)
+ };
+}
+
 function defaultHttpClient(fetchImpl=globalThis.fetch){
  async function post(path,payload){
   if(typeof fetchImpl!=='function'){
@@ -211,11 +219,12 @@ function renderOutageResult(container,outage,{el,t}){
  container.replaceChildren();
  if(!outage)return;
  const summary=el('p',{class:'preview-meta'});
- summary.textContent=t('Janela: {start} → {end} · Recorrentes perdidas: {missed} · Únicas recuperadas: {recovered} · Adiadas por fila ocupada: {busy}',{
+ summary.textContent=t('Janela: {start} → {end} · Recorrentes perdidas: {missed} · Únicas recuperadas: {catchUp} · Recorrentes no retorno: {immediate} · Adiadas por fila ocupada: {busy}',{
   start:outage.outage?.formattedStart||outage.outage?.start||'',
   end:outage.outage?.formattedEnd||outage.outage?.end||'',
   missed:outage.summary?.missedRecurringCount||0,
-  recovered:outage.summary?.recoveryDispatchCount||0,
+  catchUp:outage.summary?.catchUpOnceCount??outage.summary?.recoveryDispatchCount??0,
+  immediate:outage.summary?.immediateAtRecoveryCount||0,
   busy:outage.summary?.skippedBusyCount||0
  });
  container.append(summary);
@@ -227,12 +236,21 @@ function renderOutageResult(container,outage,{el,t}){
   }
   container.append(el('strong',{},t('Execuções recorrentes perdidas')),ul);
  }
- if(outage.recoveryDispatches?.length){
+ const onceRecoveries=(outage.recoveryDispatches||[]).filter(r=>r.policy!=='matches_recovery_tick');
+ const immediateRecoveries=(outage.recoveryDispatches||[]).filter(r=>r.policy==='matches_recovery_tick');
+ if(onceRecoveries.length){
   const ul=el('ul',{class:'preview-runs'});
-  for(const r of outage.recoveryDispatches.slice(0,8)){
+  for(const r of onceRecoveries.slice(0,8)){
    ul.append(el('li',{class:'preview-run-item'},`${r.formattedScheduledAt||r.scheduledAt} → ${r.formattedDispatchedAt||r.dispatchedAt} · ${r.routineName||r.routineId}`));
   }
   container.append(el('strong',{},t('Agendamentos únicos disparados na volta')),ul);
+ }
+ if(immediateRecoveries.length){
+  const ul=el('ul',{class:'preview-runs'});
+  for(const r of immediateRecoveries.slice(0,8)){
+   ul.append(el('li',{class:'preview-run-item'},`${r.formattedDispatchedAt||r.dispatchedAt} · ${r.routineName||r.routineId}`));
+  }
+  container.append(el('strong',{},t('Recorrentes coincidentes com o retorno')),ul);
  }
  if(outage.skippedBusy?.length){
   const ul=el('ul',{class:'preview-runs'});
@@ -286,7 +304,6 @@ export function createRoutinePreviewPanel({
   outageOutput.replaceChildren(el('p',{class:'muted'},t('Simulando indisponibilidade...')));
   try{
    const result=await client.previewOutage({
-    state:{routines,jobs,timezone:displayTz},
     durationHours,
     timezone:displayTz,
     agentId:scopeSelect.value==='agent'?agentId:null
@@ -306,7 +323,6 @@ export function createRoutinePreviewPanel({
   body.replaceChildren(el('p',{class:'muted'},t('Calculando prévia...')));
   try{
    const report=await client.previewSchedule({
-    state:{routines,jobs,timezone:displayTz},
     hours:Number(hoursSelect.value)||72,
     timezone:displayTz,
     agentId:scopeSelect.value==='agent'?agentId:null
@@ -333,21 +349,25 @@ export function createRoutinePreviewPanel({
 /**
  * Read candidate schedule draft from the existing routineEditor DOM without modifying routine-editor.mjs.
  */
-export function readDraftFromEditor(editorEl,baseRoutine,timezone){
- const tz=timezone||baseRoutine?.timezone||detectedTimezone()||DEFAULT_PREVIEW_TIMEZONE;
+export function readDraftFromEditor(editorEl,baseRoutine,timezone,{scheduleChanged=true}={}){
+ const effectiveTz=scheduleChanged
+  ?(timezone||baseRoutine?.timezone||detectedTimezone()||DEFAULT_PREVIEW_TIMEZONE)
+  :(baseRoutine?.timezone||timezone||detectedTimezone()||DEFAULT_PREVIEW_TIMEZONE);
  const promptEl=editorEl.querySelector('textarea');
  const selectEl=editorEl.querySelector('select');
  const kind=selectEl?.value||routineSchedule(baseRoutine)?.kind||'weekly';
  const candidate={
   ...baseRoutine,
   prompt:promptEl?promptEl.value:baseRoutine?.prompt,
-  timezone:tz,
-  enabled:true
+  timezone:effectiveTz,
+  enabled:baseRoutine?.enabled!==undefined?Boolean(baseRoutine.enabled):true
  };
+ if(!scheduleChanged)return candidate;
+ delete candidate.cron;
  try{
   if(kind==='once'){
    const dtInput=editorEl.querySelector('input[type="datetime-local"]');
-   candidate.schedule={kind:'once',at:localToInstant(dtInput?.value||'',tz)};
+   candidate.schedule={kind:'once',at:localToInstant(dtInput?.value||'',effectiveTz)};
   }else{
    const numbers=[...editorEl.querySelectorAll('input[type="number"]')];
    const fieldsets=[...editorEl.querySelectorAll('fieldset')];
@@ -394,12 +414,11 @@ export function readDraftFromEditor(editorEl,baseRoutine,timezone){
  */
 export function attachRoutineEditorPreview(editorEl,{
  routine,
- routines=[],
- jobs=[],
  timezone=DEFAULT_PREVIEW_TIMEZONE,
  el,
  t=s=>s,
- client=defaultHttpClient()
+ client=defaultHttpClient(),
+ debounceMs=180
 }){
  const displayTz=timezone||DEFAULT_PREVIEW_TIMEZONE;
  const panel=el('div',{class:'routine-preview routine-editor-preview'});
@@ -411,9 +430,12 @@ export function attachRoutineEditorPreview(editorEl,{
  panel.append(output);
 
  let seq=0;
- async function update(){
+ let timer=null;
+ let scheduleChanged=false;
+ async function update(forceScheduleChanged){
   const token=++seq;
-  const candidate=readDraftFromEditor(editorEl,routine,displayTz);
+  const changed=forceScheduleChanged!==undefined?forceScheduleChanged:scheduleChanged;
+  const candidate=readDraftFromEditor(editorEl,routine,displayTz,{scheduleChanged:changed});
   if(candidate._draftError){
    output.replaceChildren();
    renderValidationCards(output,{
@@ -430,7 +452,6 @@ export function attachRoutineEditorPreview(editorEl,{
   let report;
   try{
    report=await client.previewChange(candidate,{
-    state:{routines,jobs,timezone:displayTz},
     hours:72,
     timezone:displayTz
    });
@@ -441,6 +462,9 @@ export function attachRoutineEditorPreview(editorEl,{
   output.replaceChildren();
   if(report.offlineFallback&&report.summaryText){
    output.append(el('p',{class:'muted'},report.summaryText));
+  }
+  if(report.truncated){
+   output.append(el('p',{class:'muted'},t('Prévia truncada pelo limite máximo de eventos; conflitos posteriores podem não aparecer.')));
   }
   renderValidationCards(output,report.validation,{el,t});
   if(!report.offlineFallback){
@@ -457,13 +481,24 @@ export function attachRoutineEditorPreview(editorEl,{
   }
  }
 
- const onChange=()=>{update();};
+ const onChange=ev=>{
+  const target=ev?.target;
+  if(!target||target.tagName!=='TEXTAREA'){
+   scheduleChanged=true;
+  }
+  if(timer)clearTimeout(timer);
+  if(debounceMs>0){
+   timer=setTimeout(()=>{timer=null;void update();},debounceMs);
+  }else{
+   void update();
+  }
+ };
  if(typeof editorEl.addEventListener==='function'){
   editorEl.addEventListener('input',onChange);
   editorEl.addEventListener('change',onChange);
  }
  editorEl.append(panel);
- const ready=update();
+ const ready=update(false);
  panel._ready=ready;
  panel._update=update;
  return panel;

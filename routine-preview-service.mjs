@@ -11,10 +11,17 @@ export const DEFAULT_PREVIEW_TIMEZONE='America/Sao_Paulo';
 const DEFAULT_HOURS=72;
 const MAX_PREVIEW_HOURS=24*31;
 const DEFAULT_MAX_EVENTS=250;
+const MAX_ALLOWED_EVENTS=5000;
 const DEFAULT_MAX_BODY_BYTES=256*1024;
 const HOUR_MS=3_600_000;
+const MINUTE_MS=60_000;
 
 const ISSUE_EXPLANATIONS={
+ INVALID_ENTRY:{
+  title:'Estrutura de rotina inválida',
+  explanation:'O registro da rotina não é um objeto válido.',
+  suggestion:'Verifique se o item contém id, name e uma configuração de agendamento.'
+ },
  INVALID_ROUTINE:{
   title:'Estrutura de rotina inválida',
   explanation:'O registro da rotina não é um objeto válido.',
@@ -35,6 +42,11 @@ const ISSUE_EXPLANATIONS={
   explanation:'O fuso horário informado não é reconhecido pelo padrão IANA.',
   suggestion:'Use um identificador IANA válido, como America/Sao_Paulo ou UTC.'
  },
+ MISSING_TIMEZONE:{
+  title:'Fuso horário implícito (legado)',
+  explanation:'A rotina não define fuso horário próprio e usará America/Sao_Paulo por compatibilidade.',
+  suggestion:'Defina explicitamente o fuso horário ao editar a rotina.'
+ },
  INVALID_SCHEDULE:{
   title:'Agendamento inválido',
   explanation:'Os parâmetros do agendamento não formam uma regra válida.',
@@ -45,6 +57,11 @@ const ISSUE_EXPLANATIONS={
   explanation:'A data e horário configurados para o disparo único não puderam ser interpretados.',
   suggestion:'Informe uma data e horário completos no formato válido.'
  },
+ PAST_ONCE_SCHEDULE:{
+  title:'Data única no passado',
+  explanation:'Um agendamento único no passado disparará imediatamente na próxima oportunidade ou não terá efeito se já foi executado.',
+  suggestion:'Escolha uma data futura para agendar o próximo disparo.'
+ },
  PAST_ONCE_DATE:{
   title:'Data única no passado',
   explanation:'Um agendamento único no passado disparará imediatamente na próxima oportunidade ou não terá efeito se já foi executado.',
@@ -54,6 +71,11 @@ const ISSUE_EXPLANATIONS={
   title:'Expressão cron inválida',
   explanation:'A expressão cron não possui 5 campos válidos (minuto, hora, dia do mês, mês, dia da semana).',
   suggestion:'Use 5 campos separados por espaço, por exemplo: "0 9 * * 1-5".'
+ },
+ IMPOSSIBLE_CALENDAR_DATE:{
+  title:'Data impossível no calendário',
+  explanation:'A combinação de dia do mês e mês configurada nunca existe no calendário (por exemplo, 30 de fevereiro).',
+  suggestion:'Ajuste o dia do mês para um valor existente nos meses escolhidos.'
  },
  IMPOSSIBLE_CALENDAR_CRON:{
   title:'Data impossível no calendário',
@@ -70,19 +92,19 @@ const ISSUE_EXPLANATIONS={
   explanation:'A rotina está sem instruções (prompt) para o agente executar.',
   suggestion:'Escreva o objetivo e o resultado esperado da rotina antes de ativá-la.'
  },
- LEGACY_TIMEZONE_FALLBACK:{
-  title:'Fuso horário implícito (legado)',
-  explanation:'A rotina não define fuso horário próprio e usará America/Sao_Paulo por compatibilidade.',
-  suggestion:'Defina explicitamente o fuso horário ao editar a rotina.'
- },
  EXCESSIVE_FREQUENCY:{
   title:'Frequência muito alta',
   explanation:'A rotina dispara com muita frequência na janela analisada, podendo sobrecarregar a fila do agente.',
   suggestion:'Aumente o intervalo entre execuções ou restrinja os horários ativos.'
  },
+ ALREADY_DISPATCHED:{
+  title:'Agendamento único já disparado',
+  explanation:'Esta rotina única já foi executada anteriormente e não voltará a disparar sem reagendamento.',
+  suggestion:'Reagende para uma nova data futura se desejar executá-la novamente.'
+ },
  NEVER_FIRES:{
   title:'Nenhuma execução na janela',
-  explanation:'A rotina ativa não dispara nenhuma vez dentro do período simulado.',
+  explanation:'A rotina não dispara nenhuma vez dentro do período simulado.',
   suggestion:'Aumente a janela de prévia ou confira os dias e horários configurados.'
  }
 };
@@ -154,6 +176,28 @@ function clampHours(hours,fallback=DEFAULT_HOURS){
  return Math.min(n,MAX_PREVIEW_HOURS);
 }
 
+function clampMaxEvents(maxEvents,fallback=DEFAULT_MAX_EVENTS){
+ const n=Number(maxEvents);
+ if(!Number.isFinite(n)||n<=0)return fallback;
+ return Math.min(Math.floor(n),MAX_ALLOWED_EVENTS);
+}
+
+function normalizeCandidateRoutine(existing,candidate){
+ const merged=existing?{...existing,...candidate}:{...candidate};
+ if(candidate.schedule&&typeof candidate.schedule==='object'){
+  // schedule takes precedence over legacy persisted cron when editing
+  delete merged.cron;
+  // rescheduling clears previous dispatchedAt so once routines can be previewed again
+  if(candidate.schedule.kind==='once'||existing?.dispatchedAt){
+   delete merged.dispatchedAt;
+  }
+ }
+ if(candidate.enabled===undefined){
+  merged.enabled=existing?Boolean(existing.enabled):true;
+ }
+ return merged;
+}
+
 function resolveDisplayTimezone(timezone,fallback=DEFAULT_PREVIEW_TIMEZONE){
  if(!timezone)return validTimezone(fallback);
  return validTimezone(timezone);
@@ -182,7 +226,11 @@ function buildOverlapView(analysis,routinesById,displayTimezone){
   };
  });
 
+ const estMinutes=analysis?.concurrency?.estimatedDurationMinutes||5;
  const burstWindows=(analysis?.concurrency?.overLimitWindows||[]).map(b=>{
+  const startIso=b.utc||b.start;
+  const startMs=Date.parse(startIso);
+  const endIso=Number.isFinite(startMs)?new Date(startMs+estMinutes*MINUTE_MS).toISOString():startIso;
   const routineList=(b.routineIds||[]).map(id=>{
    const r=routinesById.get(id);
    return {
@@ -193,21 +241,22 @@ function buildOverlapView(analysis,routinesById,displayTimezone){
   });
   return {
    type:'burst_window',
-   start:b.utc||b.start,
-   end:b.end||b.utc,
-   formattedStart:formatInTimezone(b.utc||b.start,displayTimezone),
-   formattedEnd:formatInTimezone(b.end||b.utc,displayTimezone),
+   start:startIso,
+   end:endIso,
+   formattedStart:formatInTimezone(startIso,displayTimezone),
+   formattedEnd:formatInTimezone(endIso,displayTimezone),
    displayTimezone,
-   count:b.count,
-   windowMinutes:analysis?.concurrency?.estimatedDurationMinutes||5,
+   count:b.concurrent??b.count??routineList.length,
+   windowMinutes:estMinutes,
    routines:routineList
   };
  });
 
+ const burstWindowCount=analysis?.concurrency?.overLimitCount??burstWindows.length;
  return {
-  hasConflicts:exactCollisions.length>0||burstWindows.length>0,
+  hasConflicts:exactCollisions.length>0||burstWindowCount>0,
   exactCollisionCount:exactCollisions.length,
-  burstWindowCount:burstWindows.length,
+  burstWindowCount,
   concurrencyPeak:{
    count:analysis?.concurrency?.peak||0,
    at:analysis?.concurrency?.peakAt||null,
@@ -240,7 +289,7 @@ function enrichEvents(events,displayTimezone){
   at:ev.utc||ev.at,
   timestampMs:ev.timestampMs,
   routineTimezone:ev.timezone,
-  routineLocalSlot:ev.localSlot,
+  routineLocalSlot:ev.local||ev.slot||ev.localSlot||null,
   displayTimezone,
   displayFormatted:formatInTimezone(ev.timestampMs,displayTimezone)
  }));
@@ -271,9 +320,9 @@ function diffRoutineEvents(beforeEvents,afterEvents,routineId,displayTimezone){
  for(let i=0;i<pairCount;i++){
   const deltaMinutes=Math.round((added[i].timestampMs-removed[i].timestampMs)/60_000);
   shifted.push({
-   fromAt:removed[i].at,
+   fromAt:removed[i].utc||removed[i].at,
    fromFormatted:formatInTimezone(removed[i].timestampMs,displayTimezone),
-   toAt:added[i].at,
+   toAt:added[i].utc||added[i].at,
    toFormatted:formatInTimezone(added[i].timestampMs,displayTimezone),
    deltaMinutes
   });
@@ -325,16 +374,19 @@ export function createRoutinePreviewService({
    :parsed.routines;
   const scopedInput={...parsed,routines:filteredRoutines};
   const safeHours=clampHours(hours,DEFAULT_HOURS);
+  const safeMaxEvents=clampMaxEvents(maxEvents,DEFAULT_MAX_EVENTS);
+  const estDuration=Math.max(1,Number(burstWindowMinutes)||5);
+  const concLimit=Math.max(1,(Number(burstThreshold)||3)-1);
 
   const report=simulateSchedule(scopedInput,{
    from,
-   hours:safeHours,
+   windowHours:safeHours,
    defaultTimezone:baseDefaultTz,
    timezoneOverride:timezoneOverride?validTimezone(timezoneOverride):undefined,
    includeDisabled,
-   maxEvents,
-   burstWindowMinutes,
-   burstThreshold
+   maxEvents:safeMaxEvents,
+   estimatedDurationMinutes:estDuration,
+   concurrencyLimit:concLimit
   });
 
   const validation=explainValidation(report.validation);
@@ -347,7 +399,11 @@ export function createRoutinePreviewService({
     severity:'warning'
    })),
    ...(report.analysis?.neverFires||[]).map(item=>explainIssue({
-    code:item.reason==='impossible_schedule'?'IMPOSSIBLE_CALENDAR_CRON':'NEVER_FIRES',
+    code:item.reason==='impossible_schedule'
+     ?'IMPOSSIBLE_CALENDAR_DATE'
+     :item.reason==='already_dispatched'
+      ?'ALREADY_DISPATCHED'
+      :'NEVER_FIRES',
     routineId:item.routineId,
     routineName:item.name,
     message:item.reason,
@@ -401,25 +457,32 @@ export function createRoutinePreviewService({
   const displayTz=resolveDisplayTimezone(timezone,baseDefaultTz);
   const parsed=resolveState(state);
   const safeHours=clampHours(hours,DEFAULT_HOURS);
-  const candidate=structuredClone(candidateRoutine);
-  if(!candidate.id)candidate.id='__preview_candidate__';
+  const safeMaxEvents=clampMaxEvents(maxEvents,DEFAULT_MAX_EVENTS);
+  const simMaxEvents=Math.max(safeMaxEvents,MAX_ALLOWED_EVENTS);
+  const estDuration=Math.max(1,Number(burstWindowMinutes)||5);
+  const concLimit=Math.max(1,(Number(burstThreshold)||3)-1);
+  const rawCandidate=structuredClone(candidateRoutine);
+  if(!rawCandidate.id)rawCandidate.id='__preview_candidate__';
 
-  const existsIndex=parsed.routines.findIndex(r=>r&&r.id===candidate.id);
+  const existsIndex=parsed.routines.findIndex(r=>r&&r.id===rawCandidate.id);
+  const existing=existsIndex>=0?parsed.routines[existsIndex]:null;
+  const candidate=normalizeCandidateRoutine(existing,rawCandidate);
   const afterRoutines=existsIndex>=0
-   ?parsed.routines.map((r,i)=>i===existsIndex?{...r,...candidate}:r)
+   ?parsed.routines.map((r,i)=>i===existsIndex?candidate:r)
    :[...parsed.routines,candidate];
 
   const simOptions={
    from,
-   hours:safeHours,
+   windowHours:safeHours,
    defaultTimezone:baseDefaultTz,
-   maxEvents,
-   burstWindowMinutes,
-   burstThreshold
+   maxEvents:simMaxEvents,
+   estimatedDurationMinutes:estDuration,
+   concurrencyLimit:concLimit
   };
 
   const beforeReport=simulateSchedule(parsed,simOptions);
   const afterReport=simulateSchedule({...parsed,routines:afterRoutines},simOptions);
+  const truncated=Boolean(beforeReport.truncated||afterReport.truncated);
 
   const candidateValidationRaw=validateRoutines({routines:[candidate]},{
    defaultTimezone:baseDefaultTz,
@@ -442,6 +505,7 @@ export function createRoutinePreviewService({
    readOnly:true,
    displayTimezone:displayTz,
    window:afterReport.window,
+   truncated,
    routineId:candidate.id,
    isNewRoutine:existsIndex<0,
    validation:candidateValidation,
@@ -453,7 +517,7 @@ export function createRoutinePreviewService({
     resolvedConflicts
    },
    upcomingRuns:enrichEvents(
-    afterReport.events.filter(e=>e.routineId===candidate.id),
+    afterReport.events.filter(e=>e.routineId===candidate.id).slice(0,safeMaxEvents),
     displayTz
    ),
    candidateConflicts,
@@ -602,7 +666,10 @@ function readJsonBody(req,maxBytes){
  * - POST /api/routines/preview/outage
  * Returns true if the route was handled, false otherwise.
  */
-export function createRoutinePreviewHandler(service,{maxBodyBytes=DEFAULT_MAX_BODY_BYTES}={}){
+export function createRoutinePreviewHandler(service,{
+ maxBodyBytes=DEFAULT_MAX_BODY_BYTES,
+ allowStateOverride=false
+}={}){
  if(!service||typeof service.previewSchedule!=='function'){
   throw Error('Serviço de prévia de rotinas inválido.');
  }
@@ -627,17 +694,19 @@ export function createRoutinePreviewHandler(service,{maxBodyBytes=DEFAULT_MAX_BO
     sendJson(res,400,{error:'Corpo da requisição deve ser um objeto JSON.'});
     return true;
    }
+   const safeBody={...body};
+   if(!allowStateOverride)delete safeBody.state;
    if(path==='/api/routines/preview'){
-    sendJson(res,200,service.previewSchedule(body));
+    sendJson(res,200,service.previewSchedule(safeBody));
     return true;
    }
    if(path==='/api/routines/preview/change'){
-    const {candidate,...options}=body;
+    const {candidate,...options}=safeBody;
     sendJson(res,200,service.previewChange(candidate,options));
     return true;
    }
    if(path==='/api/routines/preview/outage'){
-    sendJson(res,200,service.previewOutage(body));
+    sendJson(res,200,service.previewOutage(safeBody));
     return true;
    }
   }catch(err){
