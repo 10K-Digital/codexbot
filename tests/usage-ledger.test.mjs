@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -505,6 +505,59 @@ test('regression: missing cachedInputTokens, total-only pricing, duration baseli
     });
     assert.equal(recAfterStale.recorded, true);
     assert.equal(fs.existsSync(staleLockPath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent stale-lock recovery preserves mutual exclusion and idempotency across processes', async () => {
+  const dir = makeTempDir();
+  try {
+    const ledgerPath = path.join(dir, 'concurrent-stale.jsonl');
+    const lockPath = `${ledgerPath}.lock`;
+    fs.writeFileSync(lockPath, '999999:dead-token', { mode: 0o600 });
+    const pastTime = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockPath, pastTime, pastTime);
+
+    const moduleUrl = new URL('../usage-ledger.mjs', import.meta.url).href;
+    const workerScript = `
+      import { createUsageLedger } from ${JSON.stringify(moduleUrl)};
+      const ledger = createUsageLedger({ filePath: ${JSON.stringify(ledgerPath)} });
+      const res = ledger.record({
+        eventId: 'shared-after-stale',
+        timestamp: '2026-12-29T10:10:00.000Z',
+        model: 'm1',
+        routine: 'r1',
+        inputTokens: 100,
+        outputTokens: 25,
+        durationMs: 200,
+      });
+      process.stdout.write(JSON.stringify({ recorded: res.recorded, duplicate: res.duplicate }));
+    `;
+
+    const runWorker = () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      child.stderr.on('data', (chunk) => { err += chunk; });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`Worker exited ${code}: ${err}`));
+        else resolve(JSON.parse(out));
+      });
+    });
+
+    const results = await Promise.all([runWorker(), runWorker()]);
+    assert.equal(results.filter((r) => r.recorded).length, 1);
+    assert.equal(results.filter((r) => r.duplicate).length, 1);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    const { events, stats } = readUsageLedger(ledgerPath);
+    assert.equal(events.length, 1);
+    assert.equal(stats.corruptedLines, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

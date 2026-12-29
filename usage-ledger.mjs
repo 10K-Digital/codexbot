@@ -349,57 +349,32 @@ function tryBreakStaleLock(lockPath) {
   const meta = readLockMeta(lockPath);
   if (!isStaleLockMeta(meta)) return;
 
-  const recoverPath = `${lockPath}.recover`;
-  const recoverToken = `${process.pid}:${crypto.randomUUID()}`;
-  const recoverTmp = `${recoverPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
-  let recoverAcquired = false;
-
-  fs.writeFileSync(recoverTmp, recoverToken, { encoding: 'utf8', mode: 0o600 });
+  // Serialize recovery per stale inode and time epoch bucket.
+  // Contenders never unlink another contender's recovery marker, so at most one
+  // contender per epoch can unlink the stale lock, and a crashed recoverer is
+  // automatically superseded in the next epoch without an orphaned-lock deadlock.
+  const epochBucket = Math.floor(Date.now() / LOCK_STALE_MS);
+  const recoverPath = `${lockPath}.recover.${meta.stat.dev}.${meta.stat.ino}.${epochBucket}`;
+  let recoverFd = null;
   try {
-    try {
-      fs.linkSync(recoverTmp, recoverPath);
-      recoverAcquired = true;
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') return;
-      // Reap an orphaned .recover lock whose owner PID is dead and past LOCK_STALE_MS
-      const recMeta = readLockMeta(recoverPath);
-      if (isStaleLockMeta(recMeta)) {
-        try {
-          const cur = fs.lstatSync(recoverPath);
-          if (cur.ino === recMeta.stat.ino && cur.dev === recMeta.stat.dev) {
-            fs.unlinkSync(recoverPath);
-            fs.linkSync(recoverTmp, recoverPath);
-            recoverAcquired = true;
-          }
-        } catch {
-          return;
-        }
-      }
-    }
-  } finally {
-    try { fs.unlinkSync(recoverTmp); } catch { /* ignore */ }
+    recoverFd = fs.openSync(recoverPath, 'wx', 0o600);
+  } catch {
+    return;
   }
-
-  if (!recoverAcquired) return;
 
   try {
     const freshMeta = readLockMeta(lockPath);
     if (!isStaleLockMeta(freshMeta)) return;
+    if (freshMeta.stat.ino !== meta.stat.ino || freshMeta.stat.dev !== meta.stat.dev) return;
     const cur = fs.lstatSync(lockPath);
-    if (cur.ino === freshMeta.stat.ino && cur.dev === freshMeta.stat.dev) {
+    if (cur.ino === meta.stat.ino && cur.dev === meta.stat.dev) {
       fs.unlinkSync(lockPath);
     }
   } catch {
     // ignore if already removed
   } finally {
-    try {
-      const current = fs.readFileSync(recoverPath, 'utf8').trim();
-      if (current === recoverToken) {
-        fs.unlinkSync(recoverPath);
-      }
-    } catch {
-      // ignore
-    }
+    try { fs.closeSync(recoverFd); } catch { /* ignore */ }
+    try { fs.unlinkSync(recoverPath); } catch { /* ignore */ }
   }
 }
 
