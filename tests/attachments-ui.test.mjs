@@ -5,6 +5,8 @@ import {
   createPreviewManager,
   validateClientFile,
   formatFileSize,
+  updateAttachmentProgress,
+  syncAttachmentTray,
 } from '../dist/attachments-ui.mjs';
 
 function deferred() {
@@ -119,9 +121,11 @@ test('attachment queue updates progress in place, bounds concurrency, cancels, a
 
 test('attachment queue enforces maxFiles on retry and aborts in-flight uploads on clearConversation', async () => {
   const inFlight = new Map();
+  const announcements = [];
   const queue = createAttachmentQueue({
     maxFiles: 2,
     concurrency: 2,
+    onAnnouncement: (msg) => announcements.push(msg),
     upload: (file, { signal }) => {
       const d = deferred();
       inFlight.set(file.name, { d, signal });
@@ -148,6 +152,7 @@ test('attachment queue enforces maxFiles on retry and aborts in-flight uploads o
   await flush();
   const f2 = queue.items('gm').find((i) => i.name === 'f2.txt');
   assert.equal(queue.retry('gm', f2.itemId), false);
+  assert.equal(announcements.at(-1), 'Use até 2 anexos por mensagem.');
 
   // clearConversation aborts in-flight f3
   queue.clearConversation('gm');
@@ -215,4 +220,170 @@ test('preview manager caches, revokes ObjectURLs on LRU eviction/clear, supports
   manager.clear();
   assert.equal(manager.stats().entries, 0);
   assert.equal(revoked.includes('blob:test-2'), true);
+});
+
+function createMockElement(tag, ownerDocument, attrs = {}) {
+  const attributes = new Map(Object.entries(attrs));
+  const node = {
+    tagName: tag.toUpperCase(),
+    ownerDocument,
+    parentNode: null,
+    children: [],
+    className: attrs.class || '',
+    textContent: '',
+    value: attrs.value ?? '',
+    setAttribute(name, val) {
+      attributes.set(name, String(val));
+      if (name === 'class') this.className = String(val);
+    },
+    getAttribute(name) {
+      return attributes.has(name) ? attributes.get(name) : null;
+    },
+    hasAttribute(name) {
+      return attributes.has(name);
+    },
+    append(...nodes) {
+      for (const child of nodes) {
+        if (child.parentNode) child.remove();
+        child.parentNode = this;
+        this.children.push(child);
+      }
+    },
+    insertBefore(newNode, refNode) {
+      if (newNode.parentNode) newNode.remove();
+      const idx = this.children.indexOf(refNode);
+      newNode.parentNode = this;
+      if (idx < 0) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+    },
+    replaceChildren(...nodes) {
+      for (const child of this.children) child.parentNode = null;
+      this.children = [];
+      this.append(...nodes);
+    },
+    replaceWith(nextNode) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx < 0) return;
+      if (nextNode.parentNode) nextNode.remove();
+      nextNode.parentNode = this.parentNode;
+      this.parentNode.children[idx] = nextNode;
+      this.parentNode = null;
+    },
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    },
+    contains(target) {
+      if (target === this) return true;
+      return this.children.some((c) => c.contains(target));
+    },
+    focus() {
+      ownerDocument.activeElement = this;
+    },
+    querySelector(selector) {
+      const match = (el) => {
+        if (selector.startsWith('.')) {
+          return el.className.split(/\s+/).includes(selector.slice(1));
+        }
+        const attrVal = /^\[([^=\]]+)="([^"]*)"\]$/.exec(selector);
+        if (attrVal) return el.getAttribute(attrVal[1]) === attrVal[2];
+        const attrOnly = /^\[([^=\]]+)\]$/.exec(selector);
+        if (attrOnly) return el.hasAttribute(attrOnly[1]);
+        return false;
+      };
+      for (const child of this.children) {
+        if (match(child)) return child;
+        const nested = child.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    },
+  };
+  return node;
+}
+
+test('updateAttachmentProgress updates progress bar and label in place in DOM', () => {
+  const doc = { activeElement: null };
+  const tray = createMockElement('div', doc, { class: 'attachment-tray' });
+  const card = createMockElement('div', doc, { class: 'attachment-card', 'data-item-id': 'att-1' });
+  const bar = createMockElement('progress', doc, { 'data-progress-bar': '', value: '0' });
+  const label = createMockElement('small', doc, { 'data-progress-label': '' });
+  label.textContent = '0%';
+  card.append(bar, label);
+  tray.append(card);
+
+  assert.equal(updateAttachmentProgress(tray, { itemId: 'att-1', progress: 64 }), true);
+  assert.equal(bar.value, 64);
+  assert.equal(bar.getAttribute('value'), '64');
+  assert.equal(label.textContent, '64%');
+
+  assert.equal(updateAttachmentProgress(tray, { itemId: 'att-missing', progress: 50 }), false);
+});
+
+test('syncAttachmentTray reuses unchanged cards, updates queued->uploading in place, and preserves focus', () => {
+  const doc = { activeElement: null };
+  const tray = createMockElement('div', doc, { class: 'attachment-tray' });
+  let createdCards = 0;
+
+  const opts = {
+    createGrid: () => createMockElement('div', doc, { class: 'attachment-grid' }),
+    createCard: (item) => {
+      createdCards += 1;
+      const card = createMockElement('div', doc, { class: `attachment-card attachment-status-${item.status}` });
+      if (item.status === 'queued' || item.status === 'uploading') {
+        const bar = createMockElement('progress', doc, { 'data-progress-bar': '', value: String(item.progress) });
+        const label = createMockElement('small', doc, { 'data-progress-label': '' });
+        label.textContent = item.status === 'queued' ? 'Na fila…' : `${item.progress}%`;
+        card.append(bar, label);
+      }
+      return card;
+    },
+    getRenderKey: (item) => `${item.status === 'queued' || item.status === 'uploading' ? 'pending' : item.status}:${item.attachment?.id || ''}:${item.error || ''}`,
+    updateCard: (card, item) => {
+      card.className = `attachment-card attachment-status-${item.status}`;
+      const label = card.querySelector('[data-progress-label]');
+      if (label) label.textContent = item.status === 'queued' ? 'Na fila…' : `${item.progress}%`;
+    },
+  };
+
+  // Initial render: 1 done, 1 queued
+  const first = syncAttachmentTray(tray, [
+    { itemId: 'att-1', status: 'done', progress: 100, attachment: { id: 'id-1' } },
+    { itemId: 'att-2', status: 'queued', progress: 0 },
+  ], opts);
+  assert.deepEqual(first, { created: 2, reused: 0, replaced: 0, removed: 0 });
+  const gridRef = tray.children[0];
+  const card1Ref = gridRef.children[0];
+  const card2Ref = gridRef.children[1];
+
+  // Transition att-2 from queued -> uploading: both cards reused, 0 rebuilds
+  const second = syncAttachmentTray(tray, [
+    { itemId: 'att-1', status: 'done', progress: 100, attachment: { id: 'id-1' } },
+    { itemId: 'att-2', status: 'uploading', progress: 15 },
+  ], opts);
+  assert.deepEqual(second, { created: 0, reused: 2, replaced: 0, removed: 0 });
+  assert.equal(tray.children[0], gridRef);
+  assert.equal(gridRef.children[0], card1Ref);
+  assert.equal(gridRef.children[1], card2Ref);
+  assert.equal(card2Ref.className, 'attachment-card attachment-status-uploading');
+  assert.equal(card2Ref.querySelector('[data-progress-label]').textContent, '15%');
+
+  // Focus card2, then transition att-2 to done: only card2 is replaced and focus is preserved
+  card2Ref.focus();
+  const third = syncAttachmentTray(tray, [
+    { itemId: 'att-1', status: 'done', progress: 100, attachment: { id: 'id-1' } },
+    { itemId: 'att-2', status: 'done', progress: 100, attachment: { id: 'id-2' } },
+  ], opts);
+  assert.deepEqual(third, { created: 0, reused: 1, replaced: 1, removed: 0 });
+  assert.equal(gridRef.children[0], card1Ref);
+  assert.notEqual(gridRef.children[1], card2Ref);
+  assert.equal(doc.activeElement, gridRef.children[1]);
+  assert.equal(createdCards, 3);
+
+  // Empty list clears tray
+  syncAttachmentTray(tray, [], opts);
+  assert.equal(tray.children.length, 0);
 });

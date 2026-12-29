@@ -216,7 +216,10 @@ export function createAttachmentQueue({
     const item = list.find((entry) => entry.itemId === itemId);
     if (!item || item.status !== 'error' || !item.file) return false;
     const activeOrDoneCount = list.filter((entry) => entry.status !== 'error').length;
-    if (activeOrDoneCount >= maxFiles) return false;
+    if (activeOrDoneCount >= maxFiles) {
+      onAnnouncement(`Use até ${maxFiles} anexos por mensagem.`);
+      return false;
+    }
     item.status = 'queued';
     item.progress = 0;
     item.error = null;
@@ -437,4 +440,91 @@ export function createPreviewManager({
   }
 
   return { open, close, clear, releaseTransient, stats };
+}
+
+export function updateAttachmentProgress(container, item) {
+  if (!container || !item?.itemId) return false;
+  const card = container.querySelector(`[data-item-id="${item.itemId}"]`);
+  if (!card) return false;
+  const bar = card.querySelector('[data-progress-bar]');
+  const label = card.querySelector('[data-progress-label]');
+  if (bar) {
+    bar.value = item.progress;
+    bar.setAttribute?.('value', String(item.progress));
+  }
+  if (label) label.textContent = `${item.progress}%`;
+  return Boolean(bar || label);
+}
+
+export function syncAttachmentTray(tray, items, {
+  createGrid,
+  createCard,
+  getRenderKey = (item) => `${item.status}:${item.attachment?.id || ''}:${item.error || ''}`,
+  updateCard = null,
+} = {}) {
+  if (!tray) return { created: 0, reused: 0, replaced: 0, removed: 0 };
+  if (!items || !items.length) {
+    tray.replaceChildren();
+    return { created: 0, reused: 0, replaced: 0, removed: 0 };
+  }
+
+  let grid = tray.querySelector('.attachment-grid');
+  if (!grid) {
+    grid = createGrid();
+    tray.replaceChildren(grid);
+  }
+
+  const existingById = new Map();
+  for (const child of [...grid.children]) {
+    const id = child.getAttribute?.('data-item-id') || child.dataset?.itemId;
+    if (id) existingById.set(id, child);
+  }
+
+  const activeDoc = tray.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const nextIds = new Set();
+  const stats = { created: 0, reused: 0, replaced: 0, removed: 0 };
+
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    nextIds.add(item.itemId);
+    const renderKey = getRenderKey(item);
+    const existing = existingById.get(item.itemId);
+    let node;
+
+    if (existing && (existing.getAttribute?.('data-render-key') || existing.dataset?.renderKey) === renderKey) {
+      node = existing;
+      if (typeof updateCard === 'function') updateCard(node, item);
+      stats.reused += 1;
+    } else {
+      node = createCard(item);
+      node.setAttribute?.('data-item-id', item.itemId);
+      node.setAttribute?.('data-render-key', renderKey);
+      if (existing) {
+        const hadFocus = Boolean(
+          activeDoc?.activeElement
+          && (activeDoc.activeElement === existing || existing.contains?.(activeDoc.activeElement)),
+        );
+        existing.replaceWith(node);
+        if (hadFocus) node.focus?.();
+        stats.replaced += 1;
+      } else {
+        stats.created += 1;
+      }
+    }
+
+    const currentAtIndex = grid.children[index];
+    if (currentAtIndex !== node) {
+      if (currentAtIndex) grid.insertBefore(node, currentAtIndex);
+      else grid.append(node);
+    }
+  }
+
+  for (const [id, child] of existingById.entries()) {
+    if (!nextIds.has(id)) {
+      child.remove();
+      stats.removed += 1;
+    }
+  }
+
+  return stats;
 }
