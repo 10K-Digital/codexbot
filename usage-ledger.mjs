@@ -136,6 +136,9 @@ export function normalizeUsageEvent(raw) {
   }
 
   const computedTotal = inputTokens + outputTokens;
+  if (!Number.isSafeInteger(computedTotal)) {
+    throw new RangeError('totalTokens (inputTokens + outputTokens) exceeds safe integer range');
+  }
   const totalTokens = raw.totalTokens === undefined || raw.totalTokens === null
     ? computedTotal
     : sanitizeNonNegativeInt(raw.totalTokens, 'totalTokens', computedTotal);

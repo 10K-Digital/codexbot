@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildUsageReport, formatUsageReportText, listLedgerFiles } from '../usage-ledger.mjs';
+import { buildUsageReport, formatUsageReportText } from '../usage-ledger.mjs';
 
 const MAX_ROTATED_LIMIT = 1000;
 const MAX_WINDOW_MS = 365 * 24 * 60 * 60 * 1000;
@@ -139,12 +139,6 @@ export function runUsageReportCli(argv, io = { stdout: process.stdout, stderr: p
     }
 
     const resolvedLedger = path.resolve(opts.ledger);
-    const existingFiles = listLedgerFiles(resolvedLedger, opts.maxRotated ?? undefined);
-    if (existingFiles.length === 0) {
-      io.stderr.write(`Error: Ledger file not found: ${resolvedLedger}\n`);
-      return 1;
-    }
-
     const pricingTable = opts.pricingPath ? loadJsonFile(opts.pricingPath, 'pricing') : null;
     const budgets = opts.budgetsPath ? loadJsonFile(opts.budgetsPath, 'budgets') : {};
 
@@ -161,6 +155,11 @@ export function runUsageReportCli(argv, io = { stdout: process.stdout, stderr: p
         routine: opts.routine ?? undefined,
       },
     });
+
+    if (report.ledger.filesRead === 0) {
+      io.stderr.write(`Error: Ledger file not found: ${resolvedLedger}\n`);
+      return 1;
+    }
 
     if (opts.format === 'json') {
       io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
