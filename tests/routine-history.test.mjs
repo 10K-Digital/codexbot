@@ -158,3 +158,82 @@ test('server.mjs serves routine-history.mjs and exposes routineRuns in snapshot'
  assert.ok(source.includes("'/routine-history.mjs':'routine-history.mjs'"));
  assert.ok(source.includes('routineRuns:collectRoutineRuns('));
 });
+
+test('sanitizeErrorText redacts sensitive quoted values with escaped quotes, escaped backslashes, and truncation',()=>{
+ const escapedDouble=sanitizeErrorText('Payload: {"secret":"part1\\"part2\\"part3","ok":"visible"}');
+ assert.ok(!escapedDouble.includes('part1'));
+ assert.ok(!escapedDouble.includes('part2'));
+ assert.ok(!escapedDouble.includes('part3'));
+ assert.ok(escapedDouble.includes('"ok":"visible"'));
+
+ const escapedBackslash=sanitizeErrorText('Payload: {"token":"value-ends-slash\\\\","status":"ok"}');
+ assert.ok(!escapedBackslash.includes('value-ends-slash'));
+ assert.ok(escapedBackslash.includes('"status":"ok"'));
+
+ const escapedBackslashQuote=sanitizeErrorText('Payload: {"password":"alpha\\\\\\"beta","next":"kept"}');
+ assert.ok(!escapedBackslashQuote.includes('alpha'));
+ assert.ok(!escapedBackslashQuote.includes('beta'));
+ assert.ok(escapedBackslashQuote.includes('"next":"kept"'));
+
+ const escapedSingle=sanitizeErrorText("Error: auth='first\\'second\\'third' tail=ok");
+ assert.ok(!escapedSingle.includes('first'));
+ assert.ok(!escapedSingle.includes('second'));
+ assert.ok(!escapedSingle.includes('third'));
+ assert.ok(escapedSingle.includes('tail=ok'));
+
+ const truncated=sanitizeErrorText('Upstream cut: {"api_key":"dummy\\"unterminated-secret');
+ assert.ok(!truncated.includes('dummy'));
+ assert.ok(!truncated.includes('unterminated-secret'));
+
+ const truncatedTrailingSlash=sanitizeErrorText('Upstream cut: {"token":"dummy-trailing-slash\\');
+ assert.ok(!truncatedTrailingSlash.includes('dummy-trailing-slash'));
+});
+
+test('renderRoutineHistoryPanel truncation note reflects retention limits and translations cover EN/ES',async()=>{
+ const {el,button}=makeDom();
+ const runs=Array.from({length:55},(_,i)=>({
+  id:`run-${i}`,
+  routineId:`r-${i%2}`,
+  routineName:'Rotina',
+  agentId:'gm',
+  conversationId:null,
+  messageId:null,
+  hasConversation:false,
+  status:'completed',
+  createdAt:new Date(Date.parse('2026-12-29T18:00:00Z')-i*60000).toISOString(),
+  durationMs:1000,
+  error:null,
+  attemptsCount:1
+ }));
+ const panel=renderRoutineHistoryPanel({
+  runs,
+  agents:[{id:'gm',name:'GM'}],
+  filters:{scope:'all',status:'all',period:'all'},
+  routineId:'all',
+  agentId:'gm',
+  el,
+  button
+ });
+ assert.ok(panel.text().includes('Exibindo as 50 execuções mais recentes entre 55 retidas (até 40 por rotina / 400 no total).'));
+
+ const {messages}=await import('../dist/translations.mjs');
+ const requiredKeys=[
+  'Sem execuções registradas','Última duração: {duration}','Sucesso: {rate}%',
+  '{count} falhas consecutivas','Execuções','Taxa de sucesso','Falhas consecutivas',
+  'Duração média','Escopo do histórico','Este agente','Todas as rotinas','Escopo',
+  'Filtrar por status','Todos os status','Em andamento','Status','Filtrar por período',
+  'Todo o período','Últimas 24h','Últimos 7 dias','Últimos 30 dias','Período',
+  'Nenhuma execução encontrada para os filtros selecionados.','Duração: {duration}',
+  '{count} tentativas','Ver detalhe do erro','Abrir conversa','Histórico · {name}',
+  'Histórico','Revisão semanal de feedbacks','Histórico de execuções',
+  'Exibindo as 50 execuções mais recentes entre {total} retidas (até 40 por rotina / 400 no total).',
+  'Conversa aberta, mas a mensagem desta execução não foi localizada no histórico recente.'
+ ];
+ for(const key of requiredKeys){
+  assert.ok(messages[key]?.en,`Missing EN translation for: ${key}`);
+  assert.ok(messages[key]?.es,`Missing ES translation for: ${key}`);
+ }
+
+ const appSource=fs.readFileSync(new URL('../dist/app.js',import.meta.url),'utf8');
+ assert.ok(appSource.includes("toast('Conversa aberta, mas a mensagem desta execução não foi localizada no histórico recente.')"));
+});

@@ -1461,3 +1461,39 @@ Object.assign(messages,{'Skill nativa':{en:'Built-in skill',es:'Skill nativa'},'
 Object.assign(messages,{"Clipboard compartilhado": {"en": "Shared clipboard", "es": "Portapapeles compartido"}, "Texto para copiar ou colar": {"en": "Text to copy or paste", "es": "Texto para copiar o pegar"}, "Aguarde a transferência atual.": {"en": "Wait for the current transfer.", "es": "Espera la transferencia actual."}, "Use o campo abaixo para copiar ou colar manualmente.": {"en": "Use the field below to copy or paste manually.", "es": "Usa el campo de abajo para copiar o pegar manualmente."}, "Texto copiado para este dispositivo.": {"en": "Text copied to this device.", "es": "Texto copiado a este dispositivo."}, "Texto colado no navegador.": {"en": "Text pasted into the browser.", "es": "Texto pegado en el navegador."}, "Copiar seleção": {"en": "Copy selection", "es": "Copiar selección"}, "Colar no navegador": {"en": "Paste into browser", "es": "Pegar en el navegador"}, "Receber clipboard do Mac": {"en": "Get Mac clipboard", "es": "Recibir portapapeles del Mac"}, "Selecionar tudo": {"en": "Select all", "es": "Seleccionar todo"}, "Copiar este texto": {"en": "Copy this text", "es": "Copiar este texto"}, "Colar este texto no navegador": {"en": "Paste this text into browser", "es": "Pegar este texto en el navegador"}, "Limpar campo": {"en": "Clear field", "es": "Limpiar campo"}, "Somente texto. As transferências usam o clipboard do Mac e acontecem apenas quando você copia ou cola.": {"en": "Text only. Transfers use the Mac clipboard and happen only when you copy or paste.", "es": "Solo texto. Las transferencias usan el portapapeles del Mac y ocurren solo al copiar o pegar."}, "Cole texto; imagens e arquivos não são suportados neste clipboard.": {"en": "Paste text; images and files are not supported by this clipboard.", "es": "Pega texto; este portapapeles no admite imágenes ni archivos."}, "O clipboard aceita até 100 KB de texto.": {"en": "The clipboard accepts up to 100 KB of text.", "es": "El portapapeles admite hasta 100 KB de texto."}, "O clipboard do Mac não respondeu.": {"en": "The Mac clipboard did not respond.", "es": "El portapapeles del Mac no respondió."}, "Não foi possível acessar o clipboard do Mac.": {"en": "Could not access the Mac clipboard.", "es": "No se pudo acceder al portapapeles del Mac."}, "Não foi possível escrever no clipboard do Mac.": {"en": "Could not write to the Mac clipboard.", "es": "No se pudo escribir en el portapapeles del Mac."}});
 
 Object.assign(messages,{'Com a tela focada: Ctrl/Cmd+C para copiar, Ctrl/Cmd+V para colar e Ctrl/Cmd+A para selecionar tudo.':{en:'With the screen focused: Ctrl/Cmd+C to copy, Ctrl/Cmd+V to paste, and Ctrl/Cmd+A to select all.',es:'Con la pantalla enfocada: Ctrl/Cmd+C para copiar, Ctrl/Cmd+V para pegar y Ctrl/Cmd+A para seleccionar todo.'}});
+
+Object.assign(messages,{
+ 'Sem execuções registradas':{en:'No executions recorded',es:'Sin ejecuciones registradas'},
+ 'Última duração: {duration}':{en:'Last duration: {duration}',es:'Última duración: {duration}'},
+ 'Sucesso: {rate}%':{en:'Success: {rate}%',es:'Éxito: {rate}%'},
+ '{count} falhas consecutivas':{en:'{count} consecutive failures',es:'{count} fallos consecutivos'},
+ 'Execuções':{en:'Executions',es:'Ejecuciones'},
+ 'Taxa de sucesso':{en:'Success rate',es:'Tasa de éxito'},
+ 'Falhas consecutivas':{en:'Consecutive failures',es:'Fallos consecutivos'},
+ 'Duração média':{en:'Average duration',es:'Duración media'},
+ 'Escopo do histórico':{en:'History scope',es:'Alcance del historial'},
+ 'Este agente':{en:'This agent',es:'Este agente'},
+ 'Todas as rotinas':{en:'All routines',es:'Todas las rutinas'},
+ 'Escopo':{en:'Scope',es:'Alcance'},
+ 'Filtrar por status':{en:'Filter by status',es:'Filtrar por estado'},
+ 'Todos os status':{en:'All statuses',es:'Todos los estados'},
+ 'Em andamento':{en:'In progress',es:'En curso'},
+ 'Status':{en:'Status',es:'Estado'},
+ 'Filtrar por período':{en:'Filter by period',es:'Filtrar por período'},
+ 'Todo o período':{en:'All time',es:'Todo el período'},
+ 'Últimas 24h':{en:'Last 24h',es:'Últimas 24h'},
+ 'Últimos 7 dias':{en:'Last 7 days',es:'Últimos 7 días'},
+ 'Últimos 30 dias':{en:'Last 30 days',es:'Últimos 30 días'},
+ 'Período':{en:'Period',es:'Período'},
+ 'Nenhuma execução encontrada para os filtros selecionados.':{en:'No executions found for the selected filters.',es:'No se encontraron ejecuciones para los filtros seleccionados.'},
+ 'Duração: {duration}':{en:'Duration: {duration}',es:'Duración: {duration}'},
+ '{count} tentativas':{en:'{count} attempts',es:'{count} intentos'},
+ 'Ver detalhe do erro':{en:'View error details',es:'Ver detalle del error'},
+ 'Abrir conversa':{en:'Open conversation',es:'Abrir conversación'},
+ 'Histórico · {name}':{en:'History · {name}',es:'Historial · {name}'},
+ 'Histórico':{en:'History',es:'Historial'},
+ 'Revisão semanal de feedbacks':{en:'Weekly feedback review',es:'Revisión semanal de comentarios'},
+ 'Histórico de execuções':{en:'Execution history',es:'Historial de ejecuciones'},
+ 'Exibindo as 50 execuções mais recentes entre {total} retidas (até 40 por rotina / 400 no total).':{en:'Showing the 50 most recent executions out of {total} retained (up to 40 per routine / 400 total).',es:'Mostrando las 50 ejecuciones más recientes de {total} retenidas (hasta 40 por rutina / 400 en total).'},
+ 'Conversa aberta, mas a mensagem desta execução não foi localizada no histórico recente.':{en:'Conversation opened, but the message for this execution was not found in recent history.',es:'Conversación abierta, pero no se encontró el mensaje de esta ejecución en el historial reciente.'}
+});
