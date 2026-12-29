@@ -1,6 +1,6 @@
 import {createRecovery} from './recovery.mjs';
 import {createPublicAccess} from './public-access.mjs';
-import {previewMessageFile} from './file-preview.mjs';
+import {previewMessageFile,createFilePreviewCache} from './file-preview.mjs';
 import {createRoutines,routineTools} from './routines.mjs';
 import {chooseRoute,retryDecision,createFailureMemory,outcomeTool,MAX_ATTEMPTS} from './routing.mjs';
 import {contextWindow,searchHistory,createMessageThreads,historyTool} from './context.mjs';
@@ -46,6 +46,7 @@ persist();
 const browser=virtualBrowser(path.join(DATA,'browser-profile'));
 const push=createPush({directory:DATA,subject:SITE||'https://localhost',state});
 const attachments=createAttachmentStore({directory:path.join(DATA,'uploads'),records:state.attachments,persist,frameOrigins:[SITE,REMOTE].filter(Boolean)});
+const filePreviewCache=createFilePreviewCache();
 const byAgent=new Map(catalog.agents.map(a=>[a.id,a])),threads=new Map(),threadAgent=new Map(),running=new Map(),pending=new Map(),requests=new Map();
 let rpcSeq=0,child,ready=false,account=null,connectionError=null,connectionPromise=null,voiceResetPromise=Promise.resolve();
 const starting=new Set();
@@ -262,7 +263,7 @@ const server=http.createServer(async(req,res)=>{
  const principal=route?clientPrincipal(req,remoteOK):null;
  if(remoteHost&&!remoteOK&&!(route&&principal))return send(403,{error:'Acesso reservado à sua conta Tailscale. Ative o Tailscale com a conta do proprietário.'});
  if(origin){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');}
- if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, A2A-Version, A2A-Extensions');res.setHeader('Access-Control-Allow-Private-Network','true');res.writeHead(204);return res.end();}
+ if(req.method==='OPTIONS'){res.setHeader('Access-Control-Allow-Methods','GET, POST, DELETE, OPTIONS');res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, A2A-Version, A2A-Extensions');res.setHeader('Access-Control-Allow-Private-Network','true');res.writeHead(204);return res.end();}
  const url=new URL(req.url,`http://${host}`);
  try{
   if(remoteHost&&await publicAccess.tailscaleGate(req,res,REMOTE))return;
@@ -287,13 +288,20 @@ const server=http.createServer(async(req,res)=>{
    }
    if(fileRoute&&['GET','HEAD'].includes(req.method))return attachments.serve(req,res,fileRoute[1]);
    if(req.method==='GET'&&url.pathname==='/api/state'){if(!remoteOK)res.setHeader('Set-Cookie',`equipe_files=${TOKEN}; HttpOnly; SameSite=Strict; Path=/api/files; Max-Age=3600`);return send(200,snapshot());}
-   if(req.method==='POST'&&url.pathname==='/api/file-preview'){const b=await body(req),m=state.messages.find(m=>m.id===b.messageId);if(!m||!byAgent.has(m.agentId)||state.jobs.find(j=>j.id===m.jobId)?.a2a)throw Error('Mensagem não encontrada.');return send(200,await previewMessageFile({message:m,target:b.target,workspace:workspace({agentId:m.agentId,conversationId:m.conversationId})}));}
+   if(req.method==='POST'&&url.pathname==='/api/file-preview'){const b=await body(req),m=state.messages.find(m=>m.id===b.messageId);if(!m||!byAgent.has(m.agentId)||state.jobs.find(j=>j.id===m.jobId)?.a2a)throw Error('Mensagem não encontrada.');const ac=new AbortController(),onClose=()=>{if(!res.writableEnded)ac.abort();};res.on('close',onClose);try{return send(200,await previewMessageFile({message:m,target:b.target,workspace:workspace({agentId:m.agentId,conversationId:m.conversationId}),cache:filePreviewCache,signal:ac.signal}));}finally{res.off('close',onClose);}}
    if(req.method==='GET'&&url.pathname==='/api/messages'){const id=url.searchParams.get('conversationId');if(!byAgent.has(id)&&!messageThreads.get(id)&&!state.channels.some(c=>'channel:'+c.id===id))throw Error('Conversa desconhecida.');let list=state.messages.filter(m=>(m.conversationId||m.agentId)===id&&!state.jobs.find(j=>j.id===m.jobId)?.a2a);const before=url.searchParams.get('before');if(before){const i=list.findIndex(m=>m.id===before);if(i<0)throw Error('Cursor inválido.');list=list.slice(0,i);}return send(200,{messages:list.slice(-50),hasMore:list.length>50});}
    if(req.method==='GET'&&url.pathname==='/api/feedback')return send(200,feedback.publicState());
    if(req.method==='GET'&&url.pathname==='/api/feedback/suggestion')return send(200,feedback.detail(url.searchParams.get('id')));
    if(req.method==='GET'&&url.pathname==='/api/voice/status')return send(200,voice.status());
    if(req.method==='POST'&&url.pathname==='/api/voice/transcribe')return send(200,await voice.transcribe(req,url.searchParams.get('lang')));
-   if(req.method==='POST'&&url.pathname==='/api/uploads')return send(201,await attachments.upload(req,url.searchParams.get('name')));
+   if(req.method==='POST'&&url.pathname==='/api/uploads'){const ac=new AbortController(),onAbort=()=>{if(!res.writableEnded)ac.abort();};req.on('aborted',onAbort);res.on('close',onAbort);const contentLength=req.headers['content-length'];const expectedSize=contentLength!==undefined&&/^\d+$/.test(String(contentLength).trim())?Number(contentLength):null;try{return send(201,await attachments.upload(req,url.searchParams.get('name'),'owner',{signal:ac.signal,expectedSize}));}finally{req.off('aborted',onAbort);res.off('close',onAbort);}}
+   const uploadRoute=/^\/api\/uploads\/([a-f0-9-]+)$/.exec(url.pathname);
+   if(uploadRoute&&req.method==='DELETE'){
+    const id=uploadRoute[1];
+    const referenced=state.jobs.some(j=>Array.isArray(j.attachmentIds)&&j.attachmentIds.includes(id))||state.messages.some(m=>Array.isArray(m.attachments)&&m.attachments.some(a=>a?.id===id));
+    if(referenced)return send(409,{error:'Este anexo já está vinculado a uma mensagem.'});
+    try{return send(200,{ok:true,removed:attachments.remove(id,'owner')});}catch(e){return send(404,{error:e.message});}
+   }
    if(req.method==='GET'&&url.pathname==='/api/push/config')return send(200,{publicKey:push.publicKey,...push.status()});
    if(req.method==='GET'&&url.pathname==='/api/skill'){const s=catalog.skills.find(s=>s.id===url.searchParams.get('id'));if(!s)return send(404,{error:'Skill não encontrada'});if(isNativeSkill(s))return send(403,{error:'As instruções de skills nativas são gerenciadas pelo sistema.'});return send(200,manage.readSkill(s.id));}
    if(req.method!=='POST')return send(405,{error:'Método não permitido'});const b=await body(req);
