@@ -344,6 +344,9 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
   const item=q.items.find(x=>x.id===itemId);
   if(!item||item.status==='sending')return false;
   const nowMs=now();
+  if(q.editingOwner&&q.editingOwner!==tabId&&q.editingUntil>nowMs){
+   return false;
+  }
   if(q.editingItemId===itemId&&q.editingOwner===tabId&&q.editingUntil-nowMs>EDIT_TTL_MS/2){
    return true;
   }

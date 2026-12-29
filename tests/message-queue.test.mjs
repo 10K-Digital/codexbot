@@ -441,3 +441,32 @@ test('newly opened tab respects active sending and editing leases on initial loa
  clock+=30000; // total 75s since initial setEditing, 30s since renewal
  assert.equal(tab2.canDispatchNext('agent-b',{jobs:[],connected:true,ready:true}),false);
 });
+
+test('renewEditing does not steal another tab active editing lease or ping-pong storage writes',()=>{
+ let clock=20000;
+ let writes=0;
+ const base=memoryStorage();
+ const countingStorage={
+  getItem:k=>base.getItem(k),
+  setItem:(k,v)=>{writes++;base.setItem(k,v);},
+  removeItem:k=>base.removeItem(k)
+ };
+ const ids=makeIds();
+ const tab1=createMessageQueue({storage:countingStorage,idGenerator:ids,now:()=>clock});
+ const tab2=createMessageQueue({storage:countingStorage,idGenerator:ids,now:()=>clock});
+
+ const item=tab1.enqueue('agent-a',{text:'Concurrent edit'});
+ tab1.setEditing('agent-a',item.id);
+ const writesAfterStart=writes;
+
+ // Tab 2 attempting to renew while Tab 1 holds an active lease must return false without writing
+ assert.equal(tab2.renewEditing('agent-a',item.id),false);
+ assert.equal(writes,writesAfterStart);
+
+ // Even after Tab 1 renews past half TTL, Tab 2 still does not steal or write
+ clock+=35000;
+ assert.equal(tab1.renewEditing('agent-a',item.id),true);
+ assert.equal(writes,writesAfterStart+1);
+ assert.equal(tab2.renewEditing('agent-a',item.id),false);
+ assert.equal(writes,writesAfterStart+1);
+});
