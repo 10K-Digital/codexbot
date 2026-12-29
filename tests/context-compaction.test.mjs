@@ -113,6 +113,14 @@ test('compactContext allows pinned decisions to use general budget when reserved
   });
   assert.equal(zeroReserve.included, 1);
   assert.ok(zeroReserve.text.includes('Decision: yes'));
+
+  // M3: 270-char decision in 500-char budget must not remain truncated when general budget has room.
+  const longDecisionText = 'Decision: ' + 'd'.repeat(260);
+  const longDecision = compactContext([{ id: 'd2', role: 'user', text: longDecisionText }], {
+    limits: { characters: 500 },
+  });
+  assert.equal(longDecision.included, 1);
+  assert.ok(longDecision.text.includes(longDecisionText), 'decision should fit untruncated');
 });
 
 test('compactContext deduplicates repeated tool outputs safely without leaving dangling refs (H3, M7)', () => {
@@ -152,14 +160,29 @@ test('compactContext deduplicates repeated tool outputs safely without leaving d
   assert.ok(!h3Result.text.includes('ref=huge-tool'), 'must not emit dangling dedup reference');
   assert.ok(h3Result.text.includes('OK src/context-compaction.mjs:10'), 'must retain content');
 
-  // M7: Code with different indentation must NOT be treated as identical.
-  const indentedA = 'if (ok) {\n  run();\n}\n'.repeat(10);
-  const indentedB = 'if (ok) {\n    run();\n}\n'.repeat(10);
+  // H3: Target without serializable id must NOT produce dangling ref=1.
+  const noIdResult = compactContext([
+    { id: 'old-1', role: 'tool', toolName: 'check', text: repeatedOutput },
+    { role: 'tool', toolName: 'check', text: repeatedOutput },
+  ]);
+  assert.equal(noIdResult.diagnostics.deduplicatedToolOutputs, 0);
+  assert.ok(!noIdResult.text.includes('ref='));
+
+  // M7: Code with different indentation (including leading spaces on line 1) must NOT be deduplicated.
+  const indentedA = '  if (ok) {\n  run();\n}\n'.repeat(10);
+  const indentedB = 'if (ok) {\n  run();\n}\n'.repeat(10);
   const indentResult = compactContext([
     { id: 'i1', role: 'tool', toolName: 'fmt', text: indentedA },
     { id: 'i2', role: 'tool', toolName: 'fmt', text: indentedB },
   ]);
   assert.equal(indentResult.diagnostics.deduplicatedToolOutputs, 0);
+
+  // M7: Plain assistant messages starting with "Tool output" must NOT be deduplicated.
+  const assistantToolLike = compactContext([
+    { id: 'a1', role: 'assistant', text: 'Tool output: ' + 'q'.repeat(200) },
+    { id: 'a2', role: 'assistant', text: 'Tool output: ' + 'q'.repeat(200) },
+  ]);
+  assert.equal(assistantToolLike.diagnostics.deduplicatedToolOutputs, 0);
 });
 
 test('safeTruncate preserves references near boundaries and extractReferences runs in linear time (M4, M6)', () => {
@@ -186,12 +209,24 @@ test('safeTruncate preserves references near boundaries and extractReferences ru
   assert.ok(boundaryTrunc.text.length <= 100);
   assert.ok(boundaryTrunc.text.includes('#42'), 'boundary reference #42 must be preserved');
 
-  // M6: Linear performance on 20,000 continuous chars with no references.
+  // M4: Multi-iteration boundary case must never cut off refsSuffix.
+  const multiRef = 'a'.repeat(48) + ' #1 #2 ' + 'b'.repeat(80) + ' #3 ' + 'z'.repeat(60);
+  const multiTrunc = safeTruncate(multiRef, 100);
+  assert.ok(multiTrunc.text.length <= 100);
+  assert.ok(!multiTrunc.text.endsWith(','), 'refsSuffix must not be cut mid-list');
+  if (multiTrunc.preservedReferences > 0) {
+    assert.ok(multiTrunc.text.endsWith(']'), 'refsSuffix must end cleanly with ]');
+  }
+
+  // M6: Linear performance on 20,000 continuous chars and "PR " + 8,000 dots + "x".
   const continuous = 'a'.repeat(20000);
+  const prDots = 'PR ' + '.'.repeat(8000) + 'x';
   const t0 = performance.now();
-  const none = extractReferences(continuous);
+  const none1 = extractReferences(continuous);
+  const none2 = extractReferences(prDots);
   const elapsed = performance.now() - t0;
-  assert.deepEqual(none, []);
+  assert.deepEqual(none1, []);
+  assert.deepEqual(none2, []);
   assert.ok(elapsed < 25, `extractReferences took ${elapsed.toFixed(2)}ms, expected linear time`);
 });
 
@@ -252,7 +287,28 @@ test('compactContext validates tool pair completeness and shares budget across p
   assert.ok(!partial.text.includes('"id":"tc-ab"'));
   assert.ok(!partial.text.includes('"id":"tr-a"'));
 
-  // M2: Long tool call + short tool result fits within tight 360-char budget via shared truncation.
+  // M1: Mixed message with toolCalls:[{id:'b'}] and toolResultOf:'a' without partners is incomplete.
+  const mixedIncomplete = compactContext([
+    {
+      id: 'mixed-1',
+      role: 'assistant',
+      toolCalls: [{ id: 'b', name: 'fnB' }],
+      toolResultOf: 'a',
+      text: 'Mixed call/result',
+    },
+  ]);
+  assert.equal(mixedIncomplete.diagnostics.preservedToolPairs, 0);
+  assert.equal(mixedIncomplete.diagnostics.droppedIncompleteToolPairs, 1);
+  assert.ok(!mixedIncomplete.text.includes('"id":"mixed-1"'));
+
+  // Tight message limit of 1 cannot split a 2-message tool pair.
+  const tightMsgLimit = compactContext(completeMsgs, { limits: { messages: 1, characters: 4000 } });
+  assert.equal(tightMsgLimit.diagnostics.preservedToolPairs, 0);
+  assert.equal(tightMsgLimit.diagnostics.droppedIncompleteToolPairs, 1);
+  assert.ok(!tightMsgLimit.text.includes('"id":"tc1"'));
+  assert.ok(!tightMsgLimit.text.includes('"id":"tr1"'));
+
+  // M2: Long tool call + short tool result fits within tight 360-char budget preserving result text "ok".
   const tightPair = compactContext(
     [
       {
@@ -268,6 +324,7 @@ test('compactContext validates tool pair completeness and shares budget across p
   assert.equal(tightPair.diagnostics.preservedToolPairs, 1);
   assert.ok(tightPair.text.includes('"id":"tc-long"'));
   assert.ok(tightPair.text.includes('"id":"tr-ok"'));
+  assert.ok(tightPair.text.includes('"text":"ok"'), 'tool result text must not be emptied');
   assert.ok(tightPair.text.length <= 360);
 });
 
@@ -289,6 +346,12 @@ test('compactContext preserves explicit system instructions while excluding syst
   });
   assert.ok(optedIn.text.includes('SYSTEM_SECRET_SHOULD_STAY_HIDDEN'));
   assert.equal(optedIn.diagnostics.preservedSystemInstructions, 1);
+
+  // L1: System message truncated to empty text must not be counted as preserved.
+  const emptySys = compactContext([{ id: 's1', role: 'system', text: 'hello' }], {
+    limits: { preserveSystem: true, characters: 92 },
+  });
+  assert.equal(emptySys.diagnostics.preservedSystemInstructions, 0);
 });
 
 test('diagnostics contains only aggregate counts and never leaks private content', () => {

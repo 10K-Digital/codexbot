@@ -29,7 +29,16 @@ const PATH_TOKEN_RE =
   /^(?:(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?|[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|ts|tsx|jsx|json|sql|md|yml|yaml|sh|py|css|html|env)(?::\d+(?:-\d+)?)?)$/;
 
 const ISSUE_NUM_RE = /^#\d{1,6}$/;
-const TRIM_PUNCT_RE = /^[([{"'`<]+|[)\]}"'`>,.;!?]+$/g;
+const LEADING_PUNCT = new Set(['(', '[', '{', '"', "'", '`', '<']);
+const TRAILING_PUNCT = new Set([')', ']', '}', '"', "'", '`', '>', ',', '.', ';', '!', '?']);
+
+function trimPunct(token) {
+  let start = 0;
+  let end = token.length;
+  while (start < end && LEADING_PUNCT.has(token[start])) start++;
+  while (end > start && TRAILING_PUNCT.has(token[end - 1])) end--;
+  return token.slice(start, end);
+}
 
 function toSafeText(value) {
   if (typeof value === 'string') return value;
@@ -84,21 +93,24 @@ export function extractReferences(text, maxRefs = 8) {
   for (let i = 0; i < tokens.length; i++) {
     const raw = tokens[i];
     if (!raw || raw.length > 240) continue;
-    const cleaned = raw.replace(TRIM_PUNCT_RE, '');
+    const cleaned = trimPunct(raw);
     if (!cleaned || cleaned.length > 200) continue;
 
     // Match "PR #123" or "issue #123" across adjacent tokens.
     if (/^(?:pr|issue)$/i.test(cleaned) && i + 1 < tokens.length) {
-      const nextCleaned = tokens[i + 1].replace(TRIM_PUNCT_RE, '');
-      if (ISSUE_NUM_RE.test(nextCleaned)) {
-        const combined = `${cleaned} ${nextCleaned}`;
-        if (!seen.has(combined)) {
-          seen.add(combined);
-          refs.push(combined);
-          if (refs.length >= maxRefs) return refs;
+      const nextRaw = tokens[i + 1];
+      if (nextRaw && nextRaw.length <= 240) {
+        const nextCleaned = trimPunct(nextRaw);
+        if (ISSUE_NUM_RE.test(nextCleaned)) {
+          const combined = `${cleaned} ${nextCleaned}`;
+          if (!seen.has(combined)) {
+            seen.add(combined);
+            refs.push(combined);
+            if (refs.length >= maxRefs) return refs;
+          }
+          i += 1;
+          continue;
         }
-        i += 1;
-        continue;
       }
     }
 
@@ -175,7 +187,21 @@ export function safeTruncate(text, maxChars) {
     if (!added) break;
   }
 
-  const combined = `${head}${marker}${tail}${refsSuffix}`.slice(0, maxChars);
+  // Recompute final head/tail once more with the final refsSuffix so refsSuffix is never cut.
+  const finalRemaining = maxChars - marker.length - refsSuffix.length;
+  if (finalRemaining <= 4) {
+    return {
+      text: source.slice(0, maxChars),
+      truncated: true,
+      preservedReferences: 0,
+    };
+  }
+  const finalHeadLen = Math.max(1, Math.floor(finalRemaining * 0.7));
+  const finalTailLen = Math.max(0, finalRemaining - finalHeadLen);
+  head = source.slice(0, finalHeadLen);
+  tail = finalTailLen > 0 ? source.slice(-finalTailLen) : '';
+
+  const combined = `${head}${marker}${tail}${refsSuffix}`;
   return {
     text: combined,
     truncated: true,
@@ -225,33 +251,41 @@ function classifyMessage(msg) {
   };
 }
 
-function getToolCallIds(msg) {
-  const ids = [];
-  if (typeof msg.toolCallId === 'string' && msg.toolCallId) ids.push(msg.toolCallId);
-  if (typeof msg.callId === 'string' && msg.callId && !ids.includes(msg.callId)) {
-    ids.push(msg.callId);
-  }
-  if (typeof msg.toolResultOf === 'string' && msg.toolResultOf && !ids.includes(msg.toolResultOf)) {
-    ids.push(msg.toolResultOf);
-  }
+function getToolRoleIds(msg, cls) {
+  const callIds = [];
+  const resultIds = [];
+  const pushUnique = (arr, id) => {
+    if (typeof id === 'string' && id && !arr.includes(id)) arr.push(id);
+  };
+
   if (Array.isArray(msg.toolCalls)) {
     for (const tc of msg.toolCalls) {
-      if (tc && typeof tc.id === 'string' && tc.id && !ids.includes(tc.id)) {
-        ids.push(tc.id);
-      }
+      if (tc) pushUnique(callIds, tc.id);
     }
   }
-  return ids;
+  if (msg.role === 'tool_call' || msg.type === 'tool_call') {
+    pushUnique(callIds, msg.toolCallId);
+    pushUnique(callIds, msg.callId);
+  }
+  if (cls.isToolResult) {
+    pushUnique(resultIds, msg.toolResultOf);
+    pushUnique(resultIds, msg.toolCallId);
+    pushUnique(resultIds, msg.callId);
+  }
+
+  const allIds = [...new Set([...callIds, ...resultIds])];
+  return { callIds, resultIds, allIds };
 }
 
 function hashToolOutput(toolName, text) {
-  // Normalize line endings and trailing whitespace per line while preserving indentation/code.
-  const normalized = toSafeText(text)
+  // Normalize line endings and trailing whitespace per line while preserving leading indentation.
+  const lines = toSafeText(text)
     .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map((line) => line.trimEnd())
-    .join('\n')
-    .trim();
+    .map((line) => line.trimEnd());
+  while (lines.length > 0 && lines[0] === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  const normalized = lines.join('\n');
   return createHash('sha256')
     .update(`${toSafeText(toolName)}\0${normalized}`)
     .digest('hex')
@@ -259,11 +293,9 @@ function hashToolOutput(toolName, text) {
 }
 
 function isDeduplicableToolMessage(msg, cls, minChars) {
-  if (msg.role === 'user' || cls.isToolCall) return false;
+  if (!cls.isToolResult || msg.role === 'user' || cls.isToolCall) return false;
   const text = toSafeText(msg.text);
-  if (text.length < minChars) return false;
-  if (cls.isToolResult) return true;
-  return /^sa[ií]da da ferramenta\b|^tool output\b/i.test(text.trim());
+  return text.length >= minChars;
 }
 
 function buildBasePayload(msg) {
@@ -400,12 +432,15 @@ export function compactContext(messages, options = {}) {
     if (!isAllowedRole) continue;
 
     const cls = classifyMessage(m);
+    const toolRoleIds = getToolRoleIds(m, cls);
     eligible.push({
       index: i,
       order: eligible.length,
       msg: m,
       cls,
-      toolCallIds: getToolCallIds(m),
+      toolCallIds: toolRoleIds.allIds,
+      callIds: toolRoleIds.callIds,
+      resultIds: toolRoleIds.resultIds,
       dedupHash: null,
       dedupTargetOrder: null,
       dedupText: undefined,
@@ -413,7 +448,7 @@ export function compactContext(messages, options = {}) {
     });
   }
 
-  // Step 1: Index potential tool-output duplicates (target = latest eligible occurrence).
+  // Step 1: Index potential tool-output duplicates (target = latest eligible occurrence with a serializable id).
   if (limits.deduplicateToolOutputs) {
     const latestByHash = new Map();
     for (let i = eligible.length - 1; i >= 0; i--) {
@@ -422,7 +457,13 @@ export function compactContext(messages, options = {}) {
       const hash = hashToolOutput(item.msg.toolName || '', item.msg.text);
       const existing = latestByHash.get(hash);
       if (!existing) {
-        latestByHash.set(hash, { order: item.order, id: item.msg.id ?? String(item.order) });
+        const hasSerializableId =
+          item.msg.id !== undefined &&
+          item.msg.id !== null &&
+          String(item.msg.id).trim() !== '';
+        if (hasSerializableId) {
+          latestByHash.set(hash, { order: item.order, id: String(item.msg.id) });
+        }
       } else {
         item.dedupHash = hash;
         item.dedupTargetOrder = existing.order;
@@ -435,15 +476,21 @@ export function compactContext(messages, options = {}) {
   const idToItems = new Map();
   if (limits.preserveToolPairs) {
     for (const item of eligible) {
-      if (!item.cls.isToolCall && !item.cls.isToolResult) continue;
-      for (const id of item.toolCallIds) {
+      for (const id of item.callIds) {
         let bucket = idToItems.get(id);
         if (!bucket) {
           bucket = { calls: [], results: [] };
           idToItems.set(id, bucket);
         }
-        if (item.cls.isToolCall) bucket.calls.push(item);
-        if (item.cls.isToolResult) bucket.results.push(item);
+        bucket.calls.push(item);
+      }
+      for (const id of item.resultIds) {
+        let bucket = idToItems.get(id);
+        if (!bucket) {
+          bucket = { calls: [], results: [] };
+          idToItems.set(id, bucket);
+        }
+        bucket.results.push(item);
       }
     }
   }
@@ -636,33 +683,41 @@ export function compactContext(messages, options = {}) {
     const availableForMembers = budgetLimit - separatorCost;
     if (availableForMembers <= 0) return false;
 
-    // Compute minimum serialized overhead for each member so earlier members cannot starve later ones.
+    // Compute minimum serialized overhead + minimum text reserve for each member.
     const overheads = unit.members.map((m) => JSON.stringify(buildBasePayload(m.msg)).length);
     const totalOverhead = overheads.reduce((sum, v) => sum + v, 0);
     if (totalOverhead > availableForMembers) return false;
-    // In Pass 1 (pinned cap), avoid severely truncating a short message when general budget is available.
+    // In Pass 1 (pinned cap), avoid truncating a pinned unit if general budget has more room.
     if (countAsPinned) {
-      const minReadable = unit.members.reduce(
-        (sum, m, i) => sum + overheads[i] + Math.min(toSafeText(m.msg.text).length, 40),
+      const fullEstimate = unit.members.reduce(
+        (sum, m, i) => sum + overheads[i] + Math.min(toSafeText(m.msg.text).length, limits.perMessage),
         0
       );
-      if (availableForMembers < minReadable) return false;
+      if (availableForMembers < fullEstimate && remainingBudget > budgetLimit) return false;
     }
 
+    const minTextReserves = unit.members.map((m) =>
+      Math.min(toSafeText(m.msg.text).length, 24)
+    );
     const renderedMembers = [];
     let usedChars = 0;
     let remainingOverhead = totalOverhead;
+    let remainingTextReserve = minTextReserves.reduce((sum, v) => sum + v, 0);
 
     for (let idx = 0; idx < unit.members.length; idx++) {
       const member = unit.members[idx];
       remainingOverhead -= overheads[idx];
+      remainingTextReserve -= minTextReserves[idx];
       const membersLeft = unit.members.length - idx;
-      const maxAllowedForMember = availableForMembers - usedChars - remainingOverhead;
-      const fairShare = Math.floor((availableForMembers - usedChars) / membersLeft);
-      const memberBudget = Math.min(
-        maxAllowedForMember,
-        Math.max(overheads[idx], Math.max(fairShare, Math.min(limits.perMessage + overheads[idx], maxAllowedForMember)))
+      const maxAllowedForMember = Math.max(
+        overheads[idx],
+        availableForMembers - usedChars - remainingOverhead - remainingTextReserve
       );
+      const fairShare = Math.floor((availableForMembers - usedChars) / membersLeft);
+      const memberBudget =
+        unit.members.length > 1
+          ? Math.min(maxAllowedForMember, Math.max(overheads[idx] + minTextReserves[idx], fairShare))
+          : Math.min(maxAllowedForMember, Math.max(overheads[idx], fairShare));
 
       // Only use dedup stub if the target full output is already selected (or in this same unit).
       const canDedup =
@@ -697,7 +752,12 @@ export function compactContext(messages, options = {}) {
       preservedReferencesCount += rendered.preservedReferences;
       if (member.cls.isDecision) preservedDecisions += 1;
       if (member.cls.isPending) preservedPendings += 1;
-      if (member.cls.isSystem) preservedSystemInstructions += 1;
+      if (member.cls.isSystem) {
+        const parsedText = JSON.parse(rendered.serialized).text;
+        if (parsedText.length > 0 || toSafeText(member.msg.text).length === 0) {
+          preservedSystemInstructions += 1;
+        }
+      }
       selectedEntries.push({
         order: member.order,
         serialized: rendered.serialized,
