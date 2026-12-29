@@ -38,8 +38,8 @@ test('validateRoutines validates exported state, catches errors and warnings',()
  const errorCodes=res.errors.map(e=>e.code).sort();
  assert.deepEqual(errorCodes,['DUPLICATE_ID','INVALID_CRON','INVALID_ONCE_DATE','INVALID_TIMEZONE']);
 
- const warningCodes=res.warnings.map(w=>w.code).sort();
- assert.deepEqual(warningCodes,['ALREADY_DISPATCHED','IMPOSSIBLE_CALENDAR_DATE']);
+ const warningCodes=[...new Set(res.warnings.map(w=>w.code))].sort();
+ assert.deepEqual(warningCodes,['ALREADY_DISPATCHED','IMPOSSIBLE_CALENDAR_DATE','MISSING_TIMEZONE']);
 
  const friendly=res.valid.find(r=>r.id==='r-friendly');
  assert.equal(friendly.cron,'30 8-18/2 * * 1,3,5');
@@ -104,6 +104,14 @@ test('simulateSchedule detects collisions, concurrency peaks, never-firing and e
  assert.equal(report.analysis.concurrency.peak,4);
  assert.ok(report.analysis.concurrency.overLimitCount>0);
 
+ // Single every-minute routine with 5m duration does NOT self-overlap (busy-skip)
+ const selfOverlap=simulateSchedule([
+  {id:'m',name:'Every min',agentId:'agent-a',enabled:true,cron:'* * * * *',timezone:'UTC'}
+ ],{from:'2026-06-01T00:00:00Z',to:'2026-06-01T00:10:00Z',estimatedDurationMinutes:5,concurrencyLimit:2});
+ assert.equal(selfOverlap.analysis.concurrency.peak,1);
+ assert.equal(selfOverlap.analysis.concurrency.overLimitCount,0);
+ assert.ok(selfOverlap.analysis.concurrency.skippedWhileBusy>0);
+
  // Never-firing
  const neverMap=Object.fromEntries(report.analysis.neverFires.map(x=>[x.routineId,x.reason]));
  assert.equal(neverMap['never-feb31'],'impossible_schedule');
@@ -154,9 +162,9 @@ test('regression: simulator matches real createRoutines().tick() 1:1 across time
  ];
 
  const fromMs=Date.parse('2026-11-01T00:00:00Z');
- const toMs=Date.parse('2026-11-01T23:59:00Z');
+ const toMs=Date.parse('2026-11-02T00:00:00Z');
 
- // Run real routines.mjs scheduler minute by minute
+ // Run real routines.mjs scheduler minute by minute across half-open [fromMs, toMs)
  const state={
   timezone:'UTC',
   routines:structuredClone(baseRoutines),
@@ -177,7 +185,7 @@ test('regression: simulator matches real createRoutines().tick() 1:1 across time
   },
   now:()=>clock
  });
- for(let t=fromMs;t<=toMs;t+=60_000){
+ for(let t=fromMs;t<toMs;t+=60_000){
   clock=t;
   real.tick();
  }
@@ -248,8 +256,8 @@ test('CLI integration: text, json, ics, outage, stdin and strict mode',()=>{
   writeFileSync(file,JSON.stringify({
    timezone:'UTC',
    routines:[
-    {id:'r1',name:'Morning',agentId:'gm',enabled:true,cron:'0 9 * * *'},
-    {id:'r2',name:'Collision',agentId:'gm',enabled:true,cron:'0 9 * * *'}
+    {id:'r1',name:'Morning',agentId:'gm',enabled:true,cron:'0 9 * * *',timezone:'UTC'},
+    {id:'r2',name:'Collision',agentId:'gm',enabled:true,cron:'0 9 * * *',timezone:'UTC'}
    ]
   }));
 
@@ -286,4 +294,66 @@ test('CLI integration: text, json, ics, outage, stdin and strict mode',()=>{
 test('parseExportPayload rejects invalid JSON and malformed root structures',()=>{
  assert.throws(()=>parseExportPayload('{bad json'),/JSON inválido/);
  assert.throws(()=>parseExportPayload({notRoutines:[]}),/Formato de exportação inválido/);
+});
+
+test('regression: missing timezone falls back to legacyTimezone (America/Sao_Paulo) like routines.mjs',()=>{
+ const baseRoutines=[{id:'legacy-tz',name:'Legacy',agentId:'gm',prompt:'p',enabled:true,cron:'0 9 * * *'}];
+ const fromMs=Date.parse('2026-06-01T00:00:00Z');
+ const toMs=Date.parse('2026-06-02T00:00:00Z');
+
+ const state={timezone:'UTC',routines:structuredClone(baseRoutines),jobs:[],scheduleSlots:{}};
+ const realFired=[];
+ let clock=fromMs;
+ const real=createRoutines({
+  state,
+  persist:()=>{},
+  enqueue:(_a,_p,{routineId})=>{realFired.push({routineId,utc:new Date(clock).toISOString()});},
+  now:()=>clock
+ });
+ for(let t=fromMs;t<toMs;t+=60_000){clock=t;real.tick();}
+
+ const sim=simulateSchedule({timezone:'UTC',routines:baseRoutines},{from:fromMs,to:toMs});
+ assert.deepEqual(sim.events.map(e=>({routineId:e.routineId,utc:e.utc})),realFired);
+ assert.equal(sim.events[0].utc,'2026-06-01T12:00:00.000Z');
+});
+
+test('half-open 168h window yields 168 hourly runs (not falsely excessive) and truncation preserves stats',()=>{
+ const hourly=simulateSchedule([
+  {id:'h',name:'Hourly',agentId:'gm',enabled:true,cron:'0 * * * *',timezone:'UTC'}
+ ],{from:'2026-06-01T00:00:00Z',windowHours:168});
+ assert.equal(hourly.events.length,168);
+ assert.equal(hourly.analysis.excessiveFrequency.length,0);
+
+ // Truncation: maxEvents=50 should not misreport a late-day routine as outside_window
+ const trunc=simulateSchedule([
+  {id:'every-min',name:'Min',agentId:'gm',enabled:true,cron:'* * * * *',timezone:'UTC'},
+  {id:'late',name:'Late',agentId:'ops',enabled:true,cron:'30 23 * * *',timezone:'UTC'}
+ ],{from:'2026-06-01T00:00:00Z',to:'2026-06-02T00:00:00Z',maxEvents:50});
+ assert.equal(trunc.truncated,true);
+ assert.equal(trunc.analysis.truncated,true);
+ assert.equal(trunc.analysis.neverFires.some(x=>x.routineId==='late'),false);
+});
+
+test('window cap rejects excessive durations and piped CLI output >64KB is not truncated',()=>{
+ assert.throws(()=>simulateSchedule([],{from:'2026-06-01T00:00:00Z',windowHours:1e9}),/limite máximo/);
+
+ const dir=mkdtempSync(join(tmpdir(),'codexbot-pipe-'));
+ try{
+  const file=join(dir,'many.json');
+  writeFileSync(file,JSON.stringify([
+   {id:'m',name:'Every min',agentId:'gm',enabled:true,cron:'* * * * *',timezone:'UTC'}
+  ]));
+  const out=execFileSync(process.execPath,[
+   'scripts/simulate-routines.mjs',
+   '--input',file,
+   '--from','2026-06-01T00:00:00Z',
+   '--hours','24',
+   '--format','json'
+  ],{encoding:'utf8',maxBuffer:10*1024*1024});
+  assert.ok(out.length>131072,'expected >128KB JSON output');
+  const parsed=JSON.parse(out);
+  assert.equal(parsed.events.length,1440);
+ }finally{
+  rmSync(dir,{recursive:true,force:true});
+ }
 });

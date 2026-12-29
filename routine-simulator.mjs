@@ -5,6 +5,7 @@ import {detectedTimezone,legacyTimezone,validTimezone} from './dist/timezone.mjs
 
 const MINUTE_MS=60_000;
 const DAY_MS=86_400_000;
+const MAX_WINDOW_DAYS=366;
 const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 
 function parseTimestamp(value,label){
@@ -102,13 +103,16 @@ export function parseExportPayload(input,{defaultTimezone}={}){
  }
  if(Array.isArray(raw)){
   const tz=validTimezone(defaultTimezone||detectedTimezone());
-  return {defaultTimezone:tz,routines:raw,scheduleSlots:{}};
+  return {defaultTimezone:tz,routines:raw,scheduleSlots:{},activeRoutineIds:[]};
  }
  if(raw&&typeof raw==='object'&&Array.isArray(raw.routines)){
   const rawTz=defaultTimezone||raw.timezone||raw.defaultTimezone||detectedTimezone();
   const tz=validTimezone(rawTz);
   const scheduleSlots=raw.scheduleSlots&&typeof raw.scheduleSlots==='object'&&!Array.isArray(raw.scheduleSlots)?{...raw.scheduleSlots}:{};
-  return {defaultTimezone:tz,routines:raw.routines,scheduleSlots};
+  const activeRoutineIds=Array.isArray(raw.jobs)
+   ?[...new Set(raw.jobs.filter(j=>j&&j.routineId&&['queued','running','waiting'].includes(j.status)).map(j=>j.routineId))]
+   :[];
+  return {defaultTimezone:tz,routines:raw.routines,scheduleSlots,activeRoutineIds};
  }
  throw Error('Formato de exportação inválido: esperado um array de rotinas ou um objeto com a propriedade "routines".');
 }
@@ -120,9 +124,11 @@ export function loadRoutinesFromFile(filePath,options={}){
 
 /**
  * Validate exported routines against CodexBot's real scheduling rules without mutating input.
+ * Matches routines.mjs:9: routines without an explicit `timezone` fall back to `legacyTimezone`
+ * (`America/Sao_Paulo`), unless `timezoneOverride` is explicitly provided.
  */
-export function validateRoutines(input,{defaultTimezone,now=Date.now()}={}){
- const parsed=parseExportPayload(input,{defaultTimezone});
+export function validateRoutines(input,{defaultTimezone,timezoneOverride,now=Date.now()}={}){
+ const parsed=parseExportPayload(input,{defaultTimezone:timezoneOverride||defaultTimezone});
  const errors=[];
  const warnings=[];
  const valid=[];
@@ -149,11 +155,18 @@ export function validateRoutines(input,{defaultTimezone,now=Date.now()}={}){
    errors.push({index,routineId:id,code:'INVALID_ENABLED',message:'Campo "enabled" deve ser booleano.'});
    continue;
   }
-  const enabled=r.enabled!==false;
+  if(r.enabled===undefined){
+   warnings.push({index,routineId:id,code:'MISSING_ENABLED',message:'Campo "enabled" ausente; tratado como desativado (compatível com routines.mjs).'});
+  }
+  const enabled=r.enabled===true;
 
   let timezone;
+  const fallbackTz=timezoneOverride||legacyTimezone;
+  if(!r.timezone){
+   warnings.push({index,routineId:id,code:'MISSING_TIMEZONE',message:`Rotina sem fuso horário explícito; usando "${fallbackTz}".`});
+  }
   try{
-   timezone=validTimezone(r.timezone||parsed.defaultTimezone||legacyTimezone);
+   timezone=validTimezone(r.timezone||fallbackTz);
   }catch{
    errors.push({index,routineId:id,code:'INVALID_TIMEZONE',message:`Fuso horário inválido: "${r.timezone}".`});
    continue;
@@ -231,6 +244,7 @@ export function validateRoutines(input,{defaultTimezone,now=Date.now()}={}){
   ok:errors.length===0,
   defaultTimezone:parsed.defaultTimezone,
   scheduleSlots:parsed.scheduleSlots,
+  activeRoutineIds:parsed.activeRoutineIds,
   total:parsed.routines.length,
   valid,
   errors,
@@ -239,13 +253,15 @@ export function validateRoutines(input,{defaultTimezone,now=Date.now()}={}){
 }
 
 /**
- * Simulate upcoming routine executions in [from, to], matching routines.mjs tick() semantics.
+ * Simulate upcoming routine executions in the half-open window [from, to)
+ * (or the single instant [from] when from === to), matching routines.mjs tick() semantics.
  */
 export function simulateSchedule(input,{
  from=Date.now(),
  to=null,
  windowHours=168,
  defaultTimezone,
+ timezoneOverride,
  includeDisabled=false,
  maxEvents=10_000,
  estimatedDurationMinutes=5,
@@ -255,12 +271,20 @@ export function simulateSchedule(input,{
  scheduleSlots
 }={}){
  const fromMs=parseTimestamp(from,'Início da janela (from)');
- const toMs=to!==null&&to!==undefined
-  ?parseTimestamp(to,'Fim da janela (to)')
-  :fromMs+Math.max(1,Number(windowHours)||168)*3_600_000;
+ let toMs;
+ if(to!==null&&to!==undefined){
+  toMs=parseTimestamp(to,'Fim da janela (to)');
+ }else{
+  const hours=Number(windowHours);
+  if(!Number.isFinite(hours)||hours<=0)throw Error('Duração da janela (windowHours) deve ser maior que zero.');
+  toMs=fromMs+hours*3_600_000;
+ }
  if(toMs<fromMs)throw Error('Fim da janela (to) deve ser maior ou igual ao início (from).');
+ if(toMs-fromMs>MAX_WINDOW_DAYS*DAY_MS){
+  throw Error(`Janela de simulação excede o limite máximo de ${MAX_WINDOW_DAYS} dias.`);
+ }
 
- const validation=validateRoutines(input,{defaultTimezone,now:fromMs});
+ const validation=validateRoutines(input,{defaultTimezone,timezoneOverride,now:fromMs});
  const effectiveSlots={...validation.scheduleSlots,...(scheduleSlots||{})};
  const candidates=validation.valid.filter(r=>includeDisabled||r.enabled);
  const recurring=candidates.filter(r=>r.kind==='recurring').map(r=>({
@@ -268,7 +292,9 @@ export function simulateSchedule(input,{
   fields:r.cron.trim().split(/\s+/),
   lastSlot:effectiveSlots[r.id]||null,
   count:0,
-  dstRepeatedSkips:0
+  lastFireMs:null,
+  minGapMinutes:Infinity,
+  dedupSkips:0
  }));
  const onceRoutines=candidates.filter(r=>r.kind==='once');
 
@@ -276,13 +302,15 @@ export function simulateSchedule(input,{
  let truncated=false;
  const formatterCache=new Map();
 
+ const singleInstant=toMs===fromMs;
+
  // Handle one-time routines: in routines.mjs tick(), a once routine fires if !dispatchedAt and at <= now.
- // Within [fromMs, toMs], if at <= fromMs it fires immediately at fromMs (catch-up); if fromMs < at <= toMs it fires at `at`.
  const onceEvents=[];
  for(const r of onceRoutines){
   if(r.dispatchedAt)continue;
   const atMs=Date.parse(r.schedule.at);
-  if(!Number.isFinite(atMs)||atMs>toMs)continue;
+  if(!Number.isFinite(atMs))continue;
+  if(singleInstant?atMs>toMs:atMs>=toMs)continue;
   const fireMs=atMs<fromMs?fromMs:atMs;
   const parts=zonedParts(fireMs,r.timezone,formatterCache);
   onceEvents.push({
@@ -300,14 +328,15 @@ export function simulateSchedule(input,{
   });
  }
 
- // Walk minute-by-minute across [fromMs, toMs] aligned to minute boundaries.
+ // Walk minute-by-minute across half-open [fromMs, toMs) (or single instant when fromMs === toMs).
  const startMinute=Math.floor(fromMs/MINUTE_MS)*MINUTE_MS;
- const endMinute=Math.floor(toMs/MINUTE_MS)*MINUTE_MS;
+ const endLimit=singleInstant?fromMs:toMs-1;
+ const endMinute=Math.floor(endLimit/MINUTE_MS)*MINUTE_MS;
  const uniqueTimezones=[...new Set(recurring.map(x=>x.routine.timezone))];
 
  for(let t=startMinute;t<=endMinute;t+=MINUTE_MS){
   const effectiveMs=t<fromMs?fromMs:t;
-  if(effectiveMs>toMs)break;
+  if(!singleInstant&&effectiveMs>=toMs)break;
   const partsByTz=new Map();
   for(const tz of uniqueTimezones){
    partsByTz.set(tz,zonedParts(effectiveMs,tz,formatterCache));
@@ -315,12 +344,17 @@ export function simulateSchedule(input,{
   for(const item of recurring){
    const parts=partsByTz.get(item.routine.timezone);
    if(!matchCronParts(item.fields,parts))continue;
-   // Matches routines.mjs: state.scheduleSlots[r.id] === slot deduplicates both same-minute ticks and DST fall-back repeated hours.
+   // Matches routines.mjs: state.scheduleSlots[r.id] === slot deduplicates same-minute ticks and adjacent DST fall-back repeats.
    if(item.lastSlot===parts.slot){
-    item.dstRepeatedSkips++;
+    item.dedupSkips++;
     continue;
    }
    item.lastSlot=parts.slot;
+   if(item.lastFireMs!==null){
+    const gap=(effectiveMs-item.lastFireMs)/MINUTE_MS;
+    if(gap<item.minGapMinutes)item.minGapMinutes=gap;
+   }
+   item.lastFireMs=effectiveMs;
    item.count++;
    if(events.length<maxEvents){
     events.push({
@@ -352,7 +386,10 @@ export function simulateSchedule(input,{
   concurrencyLimit,
   maxRunsPerDay,
   minIntervalMinutes,
-  recurringStats:recurring
+  includeDisabled,
+  truncated,
+  recurringStats:recurring,
+  onceEvents
  });
 
  return {
@@ -382,7 +419,10 @@ export function analyzeSchedule(routines,events,{
  concurrencyLimit=2,
  maxRunsPerDay=24,
  minIntervalMinutes=15,
- recurringStats=[]
+ includeDisabled=false,
+ truncated=false,
+ recurringStats=[],
+ onceEvents=null
 }={}){
  // 1. Exact-minute collisions (overall and per agent)
  const byMinute=new Map();
@@ -421,10 +461,19 @@ export function analyzeSchedule(routines,events,{
   }
  }
 
- // 2. Concurrency peaks (sweep-line with estimated duration)
+ // 2. Concurrency peaks (sweep-line with estimated duration & real busy-skip per routineId)
  const durationMs=Math.max(1,Number(estimatedDurationMinutes)||1)*MINUTE_MS;
+ const busyUntil=new Map();
  const points=[];
+ let skippedWhileBusy=0;
  for(const ev of events){
+  const until=busyUntil.get(ev.routineId)||0;
+  // Matches routines.mjs:39: a routine with an active job is skipped on subsequent ticks until it finishes.
+  if(ev.timestampMs<until){
+   skippedWhileBusy++;
+   continue;
+  }
+  busyUntil.set(ev.routineId,ev.timestampMs+durationMs);
   points.push({t:ev.timestampMs,delta:1,ev});
   points.push({t:ev.timestampMs+durationMs,delta:-1,ev});
  }
@@ -438,7 +487,7 @@ export function analyzeSchedule(routines,events,{
  const activeSet=new Set();
  const overLimitWindows=[];
  const agentActive=new Map();
- const peakByAgent={};
+ const peakByAgentMap=new Map();
 
  for(const pt of points){
   if(pt.delta===1){
@@ -446,7 +495,7 @@ export function analyzeSchedule(routines,events,{
    activeSet.add(pt.ev.routineId);
    const aCount=(agentActive.get(pt.ev.agentId)||0)+1;
    agentActive.set(pt.ev.agentId,aCount);
-   if(aCount>(peakByAgent[pt.ev.agentId]||0))peakByAgent[pt.ev.agentId]=aCount;
+   if(aCount>(peakByAgentMap.get(pt.ev.agentId)||0))peakByAgentMap.set(pt.ev.agentId,aCount);
 
    if(active>peakConcurrency){
     peakConcurrency=active;
@@ -471,8 +520,11 @@ export function analyzeSchedule(routines,events,{
    agentActive.set(pt.ev.agentId,Math.max(0,aCount));
   }
  }
+ const peakByAgent=Object.assign(Object.create(null),Object.fromEntries(peakByAgentMap));
 
- // 3. Never-firing routines & excessive frequency
+ // 3. Never-firing routines & excessive frequency (computed from uncapped stats when available)
+ const statsById=new Map(recurringStats.map(s=>[s.routine.id,s]));
+ const onceFiredSet=new Set((onceEvents||events.filter(e=>e.kind==='once')).map(e=>e.routineId));
  const eventsByRoutine=new Map();
  for(const ev of events){
   let list=eventsByRoutine.get(ev.routineId);
@@ -485,15 +537,14 @@ export function analyzeSchedule(routines,events,{
  const windowDays=Math.max(1/24,(toMs-fromMs)/DAY_MS);
 
  for(const r of routines){
-  const list=eventsByRoutine.get(r.id)||[];
-  if(!r.enabled){
+  if(!r.enabled&&!includeDisabled){
    neverFires.push({routineId:r.id,name:r.name,reason:'disabled'});
    continue;
   }
   if(r.kind==='once'){
    if(r.dispatchedAt){
     neverFires.push({routineId:r.id,name:r.name,reason:'already_dispatched'});
-   }else if(list.length===0){
+   }else if(!onceFiredSet.has(r.id)){
     neverFires.push({routineId:r.id,name:r.name,reason:'outside_window'});
    }
    continue;
@@ -502,23 +553,28 @@ export function analyzeSchedule(routines,events,{
    neverFires.push({routineId:r.id,name:r.name,reason:'impossible_schedule',cron:r.cron});
    continue;
   }
-  if(list.length===0){
+  const stat=statsById.get(r.id);
+  const count=stat?stat.count:(eventsByRoutine.get(r.id)||[]).length;
+  if(count===0){
    neverFires.push({routineId:r.id,name:r.name,reason:'outside_window',cron:r.cron});
    continue;
   }
 
-  const runsPerDay=list.length/windowDays;
-  let minGapMinutes=Infinity;
-  for(let i=1;i<list.length;i++){
-   const gap=(list[i].timestampMs-list[i-1].timestampMs)/MINUTE_MS;
-   if(gap<minGapMinutes)minGapMinutes=gap;
+  let minGapMinutes=stat?stat.minGapMinutes:Infinity;
+  if(!stat){
+   const list=eventsByRoutine.get(r.id)||[];
+   for(let i=1;i<list.length;i++){
+    const gap=(list[i].timestampMs-list[i-1].timestampMs)/MINUTE_MS;
+    if(gap<minGapMinutes)minGapMinutes=gap;
+   }
   }
-  if(runsPerDay>maxRunsPerDay||(list.length>=2&&minGapMinutes<minIntervalMinutes)){
+  const runsPerDay=count/windowDays;
+  if(runsPerDay>maxRunsPerDay||(count>=2&&minGapMinutes<minIntervalMinutes)){
    excessiveFrequency.push({
     routineId:r.id,
     name:r.name,
     cron:r.cron,
-    runsInWindow:list.length,
+    runsInWindow:count,
     runsPerDay:Number(runsPerDay.toFixed(2)),
     minGapMinutes:Number.isFinite(minGapMinutes)?Number(minGapMinutes.toFixed(2)):null
    });
@@ -526,11 +582,12 @@ export function analyzeSchedule(routines,events,{
  }
 
  const dstDeduplicated=recurringStats
-  .filter(x=>x.dstRepeatedSkips>0)
-  .map(x=>({routineId:x.routine.id,name:x.routine.name,timezone:x.routine.timezone,skippedRepeatedSlots:x.dstRepeatedSkips}));
+  .filter(x=>x.dedupSkips>0)
+  .map(x=>({routineId:x.routine.id,name:x.routine.name,timezone:x.routine.timezone,skippedRepeatedSlots:x.dedupSkips}));
 
  return {
   totalEvents:events.length,
+  truncated,
   collisions,
   agentCollisions,
   concurrency:{
@@ -540,6 +597,7 @@ export function analyzeSchedule(routines,events,{
    peakAt,
    peakRoutineIds,
    peakByAgent,
+   skippedWhileBusy,
    overLimitCount:overLimitWindows.length,
    overLimitWindows:overLimitWindows.slice(0,50)
   },
@@ -560,16 +618,17 @@ export function simulateOutageRecovery(input,{
  outageStart,
  outageEnd,
  defaultTimezone,
+ timezoneOverride,
  scheduleSlots,
- activeRoutineIds=[]
+ activeRoutineIds
 }={}){
  const startMs=parseTimestamp(outageStart,'Início da indisponibilidade (outageStart)');
  const endMs=parseTimestamp(outageEnd,'Fim da indisponibilidade (outageEnd)');
  if(endMs<startMs)throw Error('Fim da indisponibilidade (outageEnd) deve ser maior ou igual ao início.');
 
- const validation=validateRoutines(input,{defaultTimezone,now:endMs});
+ const validation=validateRoutines(input,{defaultTimezone,timezoneOverride,now:endMs});
  const effectiveSlots={...validation.scheduleSlots,...(scheduleSlots||{})};
- const busySet=new Set(activeRoutineIds);
+ const busySet=new Set(activeRoutineIds??validation.activeRoutineIds??[]);
  const formatterCache=new Map();
 
  const missedRecurring=[];
@@ -582,7 +641,7 @@ export function simulateOutageRecovery(input,{
  if(endMinute>startMs){
   const missedSim=simulateSchedule(
    {defaultTimezone:validation.defaultTimezone,routines:validation.valid.filter(r=>r.kind==='recurring'&&r.enabled),scheduleSlots:effectiveSlots},
-   {from:startMs,to:endMinute-1,defaultTimezone:validation.defaultTimezone}
+   {from:startMs,to:endMinute,defaultTimezone:validation.defaultTimezone,timezoneOverride}
   );
   for(const ev of missedSim.events){
    missedRecurring.push({
@@ -659,7 +718,7 @@ export function simulateOutageRecovery(input,{
 function escapeIcsText(value){
  return String(value??'')
   .replace(/\\/g,'\\\\')
-  .replace(/\r?\n/g,'\\n')
+  .replace(/\r\n|\r|\n/g,'\\n')
   .replace(/;/g,'\\;')
   .replace(/,/g,'\\,');
 }
@@ -676,7 +735,7 @@ export function formatIcs(report,{durationMinutes=5,prodId='-//CodexBot//Routine
  const lines=[
   'BEGIN:VCALENDAR',
   'VERSION:2.0',
-  `PRODID:${prodId}`,
+  `PRODID:${escapeIcsText(prodId)}`,
   'CALSCALE:GREGORIAN',
   'METHOD:PUBLISH'
  ];
@@ -736,6 +795,9 @@ export function formatTextReport(report,outage=null){
  lines.push('', 'Analysis:');
  lines.push(`  - Exact-minute collisions: ${a.collisions.length} (same-agent: ${a.agentCollisions.length})`);
  lines.push(`  - Peak concurrency: ${a.concurrency.peak} (limit ${a.concurrency.limit}, est. ${a.concurrency.estimatedDurationMinutes}m/run)${a.concurrency.peakAt?` at ${a.concurrency.peakAt}`:''}`);
+ if(a.concurrency.skippedWhileBusy){
+  lines.push(`  - Ticks skipped while routine busy: ${a.concurrency.skippedWhileBusy}`);
+ }
  if(a.concurrency.overLimitCount){
   lines.push(`  - Over-limit concurrency windows: ${a.concurrency.overLimitCount}`);
  }
@@ -752,7 +814,7 @@ export function formatTextReport(report,outage=null){
   }
  }
  if(a.dstDeduplicated.length){
-  lines.push(`  - DST repeated-hour deduplications: ${a.dstDeduplicated.map(d=>`${d.routineId} (${d.skippedRepeatedSlots})`).join(', ')}`);
+  lines.push(`  - Slot deduplications (DST/scheduleSlots): ${a.dstDeduplicated.map(d=>`${d.routineId} (${d.skippedRepeatedSlots})`).join(', ')}`);
  }
 
  if(outage){

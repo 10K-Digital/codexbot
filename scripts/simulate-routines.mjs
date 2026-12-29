@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import {readFileSync} from 'node:fs';
+import {readFileSync,realpathSync} from 'node:fs';
+import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {
  formatIcs,
@@ -98,6 +99,7 @@ export function runCli(argv=process.argv.slice(2),{stdinText=null}={}){
   to:values.to??null,
   windowHours,
   defaultTimezone:values.timezone,
+  timezoneOverride:values.timezone,
   includeDisabled:values['include-disabled'],
   estimatedDurationMinutes,
   concurrencyLimit,
@@ -113,7 +115,8 @@ export function runCli(argv=process.argv.slice(2),{stdinText=null}={}){
   outage=simulateOutageRecovery(payload,{
    outageStart:values['outage-start'],
    outageEnd:values['outage-end'],
-   defaultTimezone:values.timezone
+   defaultTimezone:values.timezone,
+   timezoneOverride:values.timezone
   });
  }
 
@@ -135,14 +138,15 @@ export function runCli(argv=process.argv.slice(2),{stdinText=null}={}){
  return {exitCode,stdout,stderr:''};
 }
 
-if(import.meta.url===`file://${process.argv[1]}`){
+const isMain=Boolean(process.argv[1])&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href;
+if(isMain){
  try{
   const result=runCli();
   if(result.stdout)process.stdout.write(result.stdout);
   if(result.stderr)process.stderr.write(result.stderr);
-  process.exit(result.exitCode);
+  process.exitCode=result.exitCode;
  }catch(e){
   process.stderr.write(`Erro: ${e.message}\n`);
-  process.exit(1);
+  process.exitCode=1;
  }
 }
