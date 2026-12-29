@@ -316,27 +316,41 @@ function isProcessAlive(pid) {
 }
 
 function tryBreakStaleLock(lockPath) {
-  let raw;
-  let stat;
+  const recoverPath = `${lockPath}.recover`;
+  let recoverFd = null;
   try {
-    stat = fs.statSync(lockPath);
-    raw = fs.readFileSync(lockPath, 'utf8').trim();
+    recoverFd = fs.openSync(recoverPath, 'wx', 0o600);
   } catch {
+    // Another process is already checking/recovering the lock
     return;
   }
-  const [pidStr] = raw.split(':');
-  const ownerPid = Number(pidStr);
-  // Never break a lock owned by a live process
-  if (Number.isInteger(ownerPid) && ownerPid > 0 && isProcessAlive(ownerPid)) {
-    return;
-  }
-  // Only reclaim if the owner PID is dead or lock is malformed and past LOCK_STALE_MS
-  if ((Number.isInteger(ownerPid) && ownerPid > 0) || Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+  try {
+    let raw;
+    let stat;
     try {
-      fs.unlinkSync(lockPath);
+      stat = fs.statSync(lockPath);
+      raw = fs.readFileSync(lockPath, 'utf8').trim();
     } catch {
-      // ignore race
+      return;
     }
+    const [pidStr] = raw.split(':');
+    const ownerPid = Number(pidStr);
+    // Never break a lock owned by a live process
+    if (Number.isInteger(ownerPid) && ownerPid > 0 && isProcessAlive(ownerPid)) {
+      return;
+    }
+    // While we hold recoverPath, no other process can unlink lockPath and
+    // openSync('wx') cannot overwrite it, so unlinking a dead lock is race-free.
+    if ((Number.isInteger(ownerPid) && ownerPid > 0) || Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore if already removed
+      }
+    }
+  } finally {
+    try { fs.closeSync(recoverFd); } catch { /* ignore */ }
+    try { fs.unlinkSync(recoverPath); } catch { /* ignore */ }
   }
 }
 
@@ -486,14 +500,18 @@ export function createUsageLedger(options) {
     const baseLine = `${JSON.stringify(event)}\n`;
     const needsPrefix = fileNeedsLeadingNewline(filePath);
     const incomingBytes = Buffer.byteLength(baseLine, 'utf8') + (needsPrefix ? 1 : 0);
+
+    // Tighten permissions on pre-existing active ledger before potential rotation
+    if (process.platform !== 'win32' && fs.existsSync(filePath)) {
+      fs.chmodSync(filePath, 0o600);
+    }
+
     const rotated = rotateIfNeeded(incomingBytes);
     const payload = !rotated && needsPrefix ? `\n${baseLine}` : baseLine;
 
     fs.appendFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
-    try {
+    if (process.platform !== 'win32') {
       fs.chmodSync(filePath, 0o600);
-    } catch {
-      // ignore on platforms without POSIX chmod
     }
     if (rotated) {
       // Re-sync retained IDs after pruning oldest rotated file
@@ -646,10 +664,10 @@ export function estimateCost(events, pricingTable, options = {}) {
 
     const hasInputRate = Object.hasOwn(rate, 'inputPer1M') && rate.inputPer1M !== undefined && rate.inputPer1M !== null;
     const hasOutputRate = Object.hasOwn(rate, 'outputPer1M') && rate.outputPer1M !== undefined && rate.outputPer1M !== null;
-    const isTotalOnlyWithoutBreakdown = event.totalTokens > 0 && event.inputTokens === 0 && event.outputTokens === 0;
+    const hasUnaccountedTokens = event.inputTokens + event.outputTokens !== event.totalTokens;
     if (
       (!hasInputRate && !hasOutputRate) ||
-      isTotalOnlyWithoutBreakdown ||
+      hasUnaccountedTokens ||
       (event.inputTokens > 0 && !hasInputRate) ||
       (event.outputTokens > 0 && !hasOutputRate)
     ) {
@@ -1085,13 +1103,16 @@ export function detectAnomalies(events, options = {}) {
     const observedEvents = routineEvents.filter((e) => inObservationWindow(Date.parse(e.timestamp)));
     if (!observedEvents.length) continue;
 
-    // Sliding window detection for tight short-run loops (exclude unknown/0ms durations)
+    // Sliding window detection for tight short-run loops in O(N) (exclude unknown/0ms durations)
     const shortRuns = observedEvents.filter((e) => e.durationMs > 0 && e.durationMs <= loopMaxDurationMs);
     let bestLoop = null;
     let left = 0;
+    let windowDurationSum = 0;
     for (let right = 0; right < shortRuns.length; right += 1) {
       const rightTs = Date.parse(shortRuns[right].timestamp);
+      windowDurationSum += shortRuns[right].durationMs;
       while (rightTs - Date.parse(shortRuns[left].timestamp) > loopWindowMs) {
+        windowDurationSum -= shortRuns[left].durationMs;
         left += 1;
       }
       const count = right - left + 1;
@@ -1100,9 +1121,7 @@ export function detectAnomalies(events, options = {}) {
           count,
           windowStart: shortRuns[left].timestamp,
           windowEnd: shortRuns[right].timestamp,
-          avgDurationMs: Math.round(
-            shortRuns.slice(left, right + 1).reduce((sum, e) => sum + e.durationMs, 0) / count
-          ),
+          avgDurationMs: Math.round(windowDurationSum / count),
         };
       }
     }

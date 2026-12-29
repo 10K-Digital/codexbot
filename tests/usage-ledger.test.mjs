@@ -442,16 +442,27 @@ test('regression: missing cachedInputTokens, total-only pricing, duration baseli
     assert.equal(events.length, 1);
     assert.equal(stats.corruptedLines, 1);
 
-    // Total-only event & empty pricing entry must be unpriced
+    // Total-only event, partial token breakdown, & empty pricing entry must be unpriced
     const totalOnly = normalizeUsageEvent({
       eventId: 'tot-1',
       timestamp: '2026-12-29T10:02:00.000Z',
       model: 'model-empty',
       totalTokens: 100,
     });
-    const cost = estimateCost([totalOnly], { 'model-empty': {} });
+    const partialBreakdown = normalizeUsageEvent({
+      eventId: 'partial-1',
+      timestamp: '2026-12-29T10:02:01.000Z',
+      model: 'model-partial',
+      inputTokens: 1,
+      outputTokens: 0,
+      totalTokens: 1_000_000,
+    });
+    const cost = estimateCost([totalOnly, partialBreakdown], {
+      'model-empty': {},
+      'model-partial': { inputPer1M: 1, outputPer1M: 2 },
+    });
     assert.equal(cost.pricedRuns, 0);
-    assert.deepEqual(cost.unpricedModels, ['model-empty']);
+    assert.deepEqual(cost.unpricedModels, ['model-empty', 'model-partial']);
 
     // Duration spike must NOT trigger when fewer than minBaselineRuns positive durations exist
     const baseTs = Date.parse('2026-12-29T10:00:00.000Z');
