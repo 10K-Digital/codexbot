@@ -2,23 +2,26 @@
  * Defensive secret redaction pipeline for logs, diagnostics, and tool outputs.
  *
  * Design goals:
- * - Linear time complexity (O(n)) with no catastrophic backtracking regexes.
- * - Bounded depth, string length, and node count for structured values.
- * - Safe circular reference handling.
- * - Streaming redaction across arbitrary chunk boundaries (including multi-chunk PEM blocks).
+ * - Strictly linear time complexity (O(n)) with no catastrophic backtracking regexes
+ *   and single-pass line-bounded PEM scanning.
+ * - Bounded depth, node count, string length, and aggregate character budget for structured values.
+ * - Safe circular reference handling and exception-safe traversal (Proxies, throwing getters).
+ * - Streaming redaction across arbitrary chunk boundaries (including multi-chunk PEM blocks
+ *   and secrets longer than the default overlap).
  * - Low false-positive rate on common identifiers (UUIDs, git SHAs, SHA-256 digests, token counts).
  */
 
 const DEFAULT_MAX_DEPTH = 12;
 const DEFAULT_MAX_NODES = 2000;
 const DEFAULT_MAX_STRING_LENGTH = 65536;
+const DEFAULT_MAX_TOTAL_CHARS = 262144;
 const DEFAULT_MAX_ARRAY_LENGTH = 500;
 const DEFAULT_MAX_OBJECT_KEYS = 200;
-const DEFAULT_STREAM_OVERLAP = 256;
+const DEFAULT_STREAM_OVERLAP = 2048;
+const DEFAULT_STREAM_MAX_LINE_HOLD = 16384;
 const DEFAULT_STREAM_MAX_PEM_BYTES = 131072;
 
 const PEM_BEGIN_PREFIX = '-----BEGIN ';
-const PEM_PRIVATE_SUFFIX = 'PRIVATE KEY-----';
 const PEM_END_PREFIX = '-----END ';
 
 /**
@@ -28,11 +31,17 @@ const SENSITIVE_KEY_EXACT = new Set([
   'password',
   'passwd',
   'pwd',
+  'pass',
   'passphrase',
   'secret',
   'secrets',
+  'secretkey',
+  'secretaccesskey',
+  'accesskey',
   'token',
   'tokens',
+  'jwt',
+  'auth',
   'apikey',
   'accesstoken',
   'refreshtoken',
@@ -50,11 +59,14 @@ const SENSITIVE_KEY_EXACT = new Set([
   'authorization',
   'proxyauthorization',
   'cookie',
+  'cookies',
   'setcookie',
   'xapikey',
   'xauthtoken',
   'xaccesstoken',
+  'xcsrftoken',
   'sessionid',
+  'sessionkey',
   'sessiontoken',
   'csrf',
   'csrftoken',
@@ -68,6 +80,7 @@ const SENSITIVE_KEY_EXACT = new Set([
   'smtppassword',
   'vapidprivatekey',
   'bottoken',
+  'accountkey',
 ]);
 
 /**
@@ -114,14 +127,21 @@ const SAFE_KEY_EXACT = new Set([
 const SENSITIVE_QUERY_KEYS = new Set([
   'token',
   'access_token',
+  'access-token',
   'refresh_token',
+  'refresh-token',
   'id_token',
+  'id-token',
   'auth_token',
+  'auth-token',
   'api_key',
+  'api-key',
   'apikey',
+  'x-api-key',
   'key',
   'secret',
   'client_secret',
+  'client-secret',
   'password',
   'passwd',
   'pwd',
@@ -134,6 +154,7 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'x-goog-credential',
   'auth',
   'session_id',
+  'session-id',
   'session',
 ]);
 
@@ -153,20 +174,19 @@ export function isSensitiveKey(key) {
   if (SAFE_KEY_EXACT.has(norm)) return false;
   if (SENSITIVE_KEY_EXACT.has(norm)) return true;
 
-  // Suffix / compound matches for custom env-like or config keys
   if (
     norm.endsWith('password') ||
     norm.endsWith('passwd') ||
     norm.endsWith('passphrase') ||
     norm.endsWith('secret') ||
+    norm.endsWith('secretkey') ||
+    norm.endsWith('accesskey') ||
     norm.endsWith('apikey') ||
     norm.endsWith('privatekey') ||
-    norm.endsWith('accesstoken') ||
-    norm.endsWith('refreshtoken') ||
-    norm.endsWith('authtoken') ||
-    norm.endsWith('bearertoken') ||
-    norm.endsWith('sessiontoken') ||
-    norm.endsWith('bottoken')
+    norm.endsWith('sessionkey') ||
+    norm.endsWith('signingkey') ||
+    norm.endsWith('encryptionkey') ||
+    norm.endsWith('token')
   ) {
     return true;
   }
@@ -183,15 +203,39 @@ function makePlaceholder(category, customPlaceholder) {
   return `[REDACTED:${category}]`;
 }
 
+function isExactPlaceholder(val, customPlaceholder) {
+  if (typeof customPlaceholder === 'string') {
+    return val === customPlaceholder;
+  }
+  return /^\[REDACTED:[a-z0-9-]+\]$/.test(val);
+}
+
 function recordHit(stats, category) {
   if (!stats) return;
   stats.total += 1;
   stats.byCategory[category] = (stats.byCategory[category] || 0) + 1;
 }
 
+function isPrivatePemHeader(headerLine) {
+  return (
+    headerLine.startsWith(PEM_BEGIN_PREFIX) &&
+    (headerLine.endsWith('PRIVATE KEY-----') || headerLine.endsWith('PRIVATE KEY BLOCK-----'))
+  );
+}
+
+function isPemBodyLine(trimmedLine) {
+  if (trimmedLine.length === 0) return true;
+  if (/^(Proc-Type|DEK-Info|Version|Comment|Hash|Charset):/i.test(trimmedLine)) return true;
+  // Base64 or OpenPGP armored checksum line (=xxxx)
+  return /^=?[A-Za-z0-9+/=]{4,}$/.test(trimmedLine);
+}
+
 /**
- * Linear-time PEM private key block redaction using indexOf scanning.
- * Handles both complete blocks (BEGIN ... END) and truncated blocks (BEGIN without END).
+ * Strictly O(n) single-pass PEM private key block redaction.
+ * Handles:
+ * - Complete PEM blocks (RSA, EC, OPENSSH, ENCRYPTED, PGP PRIVATE KEY BLOCK, etc.)
+ * - Truncated PEM blocks (with real newlines or JSON-escaped `\\n`)
+ * - Stray `-----BEGIN foo` followed by a real private key header without skipping the real key
  */
 function redactPemBlocks(input, placeholderFn, stats) {
   if (!input.includes(PEM_BEGIN_PREFIX)) return input;
@@ -206,16 +250,26 @@ function redactPemBlocks(input, placeholderFn, stats) {
       break;
     }
 
+    // Header closing `-----` must be on the same line (and within 80 chars)
+    const lineEndForHeader = input.indexOf('\n', beginIdx);
+    const escapedNlForHeader = input.indexOf('\\n', beginIdx);
+    const maxHeaderEnd = Math.min(
+      input.length,
+      beginIdx + 96,
+      lineEndForHeader === -1 ? input.length : lineEndForHeader,
+      escapedNlForHeader === -1 ? input.length : escapedNlForHeader,
+    );
+
     const headerEndIdx = input.indexOf('-----', beginIdx + PEM_BEGIN_PREFIX.length);
-    if (headerEndIdx === -1) {
-      out += input.slice(cursor);
-      break;
+    if (headerEndIdx === -1 || headerEndIdx + 5 > maxHeaderEnd) {
+      // Not a valid single-line PEM header; advance past `-----BEGIN ` so we don't skip a real header on the next line
+      out += input.slice(cursor, beginIdx + PEM_BEGIN_PREFIX.length);
+      cursor = beginIdx + PEM_BEGIN_PREFIX.length;
+      continue;
     }
 
     const headerLine = input.slice(beginIdx, headerEndIdx + 5);
-    const isPrivateKey = headerLine.endsWith(PEM_PRIVATE_SUFFIX) && !headerLine.includes('\n');
-
-    if (!isPrivateKey) {
+    if (!isPrivatePemHeader(headerLine)) {
       out += input.slice(cursor, headerEndIdx + 5);
       cursor = headerEndIdx + 5;
       continue;
@@ -224,63 +278,101 @@ function redactPemBlocks(input, placeholderFn, stats) {
     out += input.slice(cursor, beginIdx);
     const keyLabel = headerLine.slice(PEM_BEGIN_PREFIX.length, -5);
     const expectedEnd = `${PEM_END_PREFIX}${keyLabel}-----`;
-    const endIdx = input.indexOf(expectedEnd, headerEndIdx + 5);
 
     recordHit(stats, 'private-key');
     out += placeholderFn('private-key');
 
-    if (endIdx !== -1) {
-      cursor = endIdx + expectedEnd.length;
-    } else {
-      // Truncated PEM block: redact through the base64/header body until a blank line or non-PEM line
-      let scan = headerEndIdx + 5;
-      while (scan < input.length) {
-        const nl = input.indexOf('\n', scan);
-        const lineEnd = nl === -1 ? input.length : nl;
-        const line = input.slice(scan, lineEnd).trim();
-        // Allow empty line right after header, Proc-Type/DEK-Info headers, or base64 lines
-        if (
-          line.length === 0 ||
-          /^[A-Za-z0-9+/=]{16,}$/.test(line) ||
-          /^(Proc-Type|DEK-Info):/.test(line)
-        ) {
-          scan = nl === -1 ? input.length : nl + 1;
-          if (line.length === 0 && scan > headerEndIdx + 6) break;
-        } else {
+    // Detect whether this PEM block uses literal newlines or JSON-escaped `\n`
+    let scan = headerEndIdx + 5;
+    const usesEscapedNl =
+      input.startsWith('\\n', scan) ||
+      (input.startsWith('\\r\\n', scan));
+    const sep = usesEscapedNl ? '\\n' : '\n';
+    if (usesEscapedNl) {
+      scan += input.startsWith('\\r\\n', scan) ? 4 : 2;
+    } else if (input.startsWith('\r\n', scan)) {
+      scan += 2;
+    } else if (input.startsWith('\n', scan)) {
+      scan += 1;
+    }
+
+    let blankLinesSeen = 0;
+    while (scan < input.length) {
+      const nextSep = input.indexOf(sep, scan);
+      const lineEnd = nextSep === -1 ? input.length : nextSep;
+      let rawLine = input.slice(scan, lineEnd);
+      if (usesEscapedNl) {
+        if (rawLine.endsWith('\\r')) rawLine = rawLine.slice(0, -2);
+        const quoteIdx = rawLine.indexOf('"');
+        if (quoteIdx !== -1) {
+          const beforeQuote = rawLine.slice(0, quoteIdx).trim();
+          if (beforeQuote.length > 0 && isPemBodyLine(beforeQuote)) {
+            scan += quoteIdx;
+          }
           break;
         }
       }
-      cursor = scan;
+      const trimmed = rawLine.trim();
+
+      if (trimmed === expectedEnd || trimmed.startsWith(expectedEnd)) {
+        const endPos = scan + rawLine.indexOf(expectedEnd) + expectedEnd.length;
+        scan = endPos;
+        break;
+      }
+
+      if (trimmed.length === 0) {
+        blankLinesSeen += 1;
+        scan = nextSep === -1 ? input.length : nextSep + sep.length;
+        // Allow one blank line after header (e.g. PGP armor) but stop on subsequent blank lines
+        if (blankLinesSeen > 1) break;
+        continue;
+      }
+
+      if (isPemBodyLine(trimmed)) {
+        scan = nextSep === -1 ? input.length : nextSep + sep.length;
+        continue;
+      }
+
+      // Non-PEM line encountered: stop here so trailing logs are preserved
+      break;
     }
+
+    cursor = scan;
   }
 
   return out;
 }
 
 /**
- * Redact credentials embedded in URLs (userinfo and sensitive query params).
- * Uses simple non-backtracking regexes.
+ * Redact credentials embedded in URLs (userinfo and sensitive query/form params).
  */
-function redactUrls(input, placeholderFn, stats) {
+function redactUrls(input, placeholderFn, stats, customPlaceholder) {
   let result = input;
 
-  // 1. Userinfo in URLs: scheme://user:pass@host or scheme://token@host
+  // 1. Userinfo in URLs: scheme://user:pass@host (handles unencoded `@` inside password by greedy match to last `@` before `/` or whitespace)
   result = result.replace(
-    /\b([a-zA-Z][a-zA-Z0-9+.-]{1,15}:\/\/)([^\s/@"'`<>]{1,256})@([^\s/"'`<>]+)/g,
+    /\b([a-zA-Z][a-zA-Z0-9+.-]{1,15}:\/\/)([^\s/"'`<>]+)@([^\s/"'`<>]+)/g,
     (match, scheme, userinfo, host) => {
-      // Skip already-redacted placeholders
-      if (userinfo.includes('[REDACTED:')) return match;
+      if (isExactPlaceholder(userinfo, customPlaceholder)) return match;
       recordHit(stats, 'url-credentials');
       return `${scheme}${placeholderFn('url-credentials')}@${host}`;
     },
   );
 
-  // 2. Sensitive query parameters in URLs or query strings: ?token=abc&foo=bar
+  // 2. Sensitive query/form parameters: ?token=abc, &api_key=xyz, ;secret=123, or start-of-string form body
   result = result.replace(
-    /([?&])([A-Za-z0-9_.-]{1,64})=([^&#\s"'`<>]{1,512})/g,
+    /(^|[?&;])([A-Za-z0-9_.%-]{1,64})=([^&#;\s"'`<>]+)/g,
     (match, sep, rawKey, rawVal) => {
-      if (rawVal.startsWith('[REDACTED:')) return match;
-      if (!SENSITIVE_QUERY_KEYS.has(rawKey.toLowerCase())) return match;
+      if (isExactPlaceholder(rawVal, customPlaceholder)) return match;
+      let decodedKey = rawKey;
+      if (rawKey.includes('%')) {
+        try {
+          decodedKey = decodeURIComponent(rawKey);
+        } catch {
+          decodedKey = rawKey;
+        }
+      }
+      if (!SENSITIVE_QUERY_KEYS.has(decodedKey.toLowerCase())) return match;
       recordHit(stats, 'url-query-secret');
       return `${sep}${rawKey}=${placeholderFn('url-query-secret')}`;
     },
@@ -291,93 +383,129 @@ function redactUrls(input, placeholderFn, stats) {
 
 /**
  * Ordered list of linear-time pattern rules.
- * Every regex uses simple character classes without nested quantifiers.
+ * Every regex uses simple character classes without nested quantifiers or artificial upper caps
+ * that could break `\b` on long tokens.
  */
 const TEXT_RULES = [
   // Authorization & Proxy-Authorization headers (Bearer, Basic, Token, ApiKey, Digest)
   {
     category: 'auth-header',
     regex:
-      /\b((?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+)([A-Za-z0-9._~+/=-]{8,1024})/gi,
-    replace: (_m, prefix, _val, ph) => `${prefix}${ph}`,
+      /\b((?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+)([A-Za-z0-9._~+/=-]{8,})/gi,
+    replace: (_m, g, ph) => `${g[0]}${ph}`,
   },
-  // Standalone Bearer token (e.g. in logs or error messages)
+  // Standalone Bearer or Basic token (e.g. in JSON, util.inspect, or error messages)
   {
     category: 'bearer-token',
-    regex: /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{16,1024})\b/g,
-    replace: (_m, prefix, _val, ph) => `${prefix}${ph}`,
+    regex: /\b((?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{16,})/g,
+    replace: (_m, g, ph) => `${g[0]}${ph}`,
   },
-  // Sensitive HTTP headers: X-API-Key, X-Auth-Token, X-Access-Token, Cookie, Set-Cookie
+  // Sensitive HTTP headers: X-API-Key, X-Auth-Token, X-Access-Token, X-Secret-Key, Cookie, Set-Cookie
   {
     category: 'auth-header',
     regex:
-      /\b((?:X-API-Key|X-Auth-Token|X-Access-Token|X-Secret-Key|Cookie|Set-Cookie)\s*:\s*)([^\r\n]{6,1024})/gi,
-    replace: (_m, prefix, _val, ph) => `${prefix}${ph}`,
+      /\b((?:X-API-Key|X-Auth-Token|X-Access-Token|X-Secret-Key|Cookie|Set-Cookie)\s*:\s*)([^\r\n]{6,})/gi,
+    replace: (_m, g, ph) => `${g[0]}${ph}`,
   },
-  // JSON Web Tokens (3 base64url segments starting with eyJ)
+  // JSON Web Tokens (3 base64url segments starting with eyJ, no upper length cap)
   {
     category: 'jwt',
-    regex: /\beyJ[A-Za-z0-9_-]{8,512}\.eyJ[A-Za-z0-9_-]{8,1024}\.[A-Za-z0-9_-]{8,512}\b/g,
-    replace: (_m, ph) => ph,
+    regex: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    replace: (_m, _g, ph) => ph,
   },
   // OpenAI / Anthropic API keys (sk-..., sk-proj-..., sk-ant-..., sk-svcacct-...)
   {
     category: 'api-key',
-    regex: /\bsk-(?:proj-|ant-|svcacct-|admin-)?[A-Za-z0-9_-]{20,256}\b/g,
-    replace: (_m, ph) => ph,
+    regex: /\bsk-(?:proj-|ant-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\b/g,
+    replace: (_m, _g, ph) => ph,
   },
   // GitHub tokens (classic, fine-grained, OAuth, user-to-server, server-to-server, refresh)
   {
     category: 'github-token',
-    regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,256}\b|\bgithub_pat_[A-Za-z0-9_]{20,256}\b/g,
-    replace: (_m, ph) => ph,
+    regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+    replace: (_m, _g, ph) => ph,
+  },
+  // GitLab personal access tokens
+  {
+    category: 'gitlab-token',
+    regex: /\bglpat-[A-Za-z0-9_-]{20,}\b/g,
+    replace: (_m, _g, ph) => ph,
   },
   // AWS Access Key IDs
   {
     category: 'aws-key',
     regex: /\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g,
-    replace: (_m, ph) => ph,
+    replace: (_m, _g, ph) => ph,
   },
-  // Google / Gemini API keys
+  // Google / Gemini API keys & OAuth tokens
   {
     category: 'google-api-key',
-    regex: /\bAIza[0-9A-Za-z_-]{35}\b/g,
-    replace: (_m, ph) => ph,
+    regex: /\bAIza[0-9A-Za-z_-]{35}\b|\bya29\.[0-9A-Za-z_-]{20,}\b|\bGOCSPX-[0-9A-Za-z_-]{20,}\b/g,
+    replace: (_m, _g, ph) => ph,
   },
   // Slack tokens
   {
     category: 'slack-token',
-    regex: /\bxox[baprs]-[0-9A-Za-z-]{10,256}\b|\bxapp-[0-9A-Za-z-]{10,256}\b/g,
-    replace: (_m, ph) => ph,
+    regex: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b|\bxapp-[0-9A-Za-z-]{10,}\b/g,
+    replace: (_m, _g, ph) => ph,
   },
   // Stripe keys & webhook secrets
   {
     category: 'stripe-key',
-    regex: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,256}\b|\bwhsec_[0-9A-Za-z]{16,256}\b/g,
-    replace: (_m, ph) => ph,
+    regex: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b|\bwhsec_[0-9A-Za-z]{16,}\b/g,
+    replace: (_m, _g, ph) => ph,
+  },
+  // SendGrid API keys
+  {
+    category: 'sendgrid-key',
+    regex: /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g,
+    replace: (_m, _g, ph) => ph,
   },
   // Other well-known prefixed tokens (npm, PyPI, HuggingFace, Groq, xAI)
   {
     category: 'provider-token',
     regex:
-      /\b(?:npm_[A-Za-z0-9]{20,128}|pypi-[A-Za-z0-9_-]{20,256}|hf_[A-Za-z0-9]{20,128}|gsk_[A-Za-z0-9]{20,128}|xai-[A-Za-z0-9]{20,128})\b/g,
-    replace: (_m, ph) => ph,
+      /\b(?:npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{20,})\b/g,
+    replace: (_m, _g, ph) => ph,
   },
-  // Telegram bot tokens (8-10 digit bot ID + colon + 35-char secret)
+  // Telegram bot tokens (both bare and `bot<id>:<token>` in Telegram API URLs)
   {
     category: 'telegram-token',
-    regex: /\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b/g,
-    replace: (_m, ph) => ph,
+    regex: /(?:\bbot|\b)([0-9]{8,10}:[A-Za-z0-9_-]{35})\b/g,
+    replace: (m, g, ph) => (m.startsWith('bot') ? `bot${ph}` : ph),
   },
-  // Key-value assignments in env/logs/config: api_key=..., password: "...", client_secret='...'
+  // CLI flags: --password val, --token=val, --api-key val, curl -u user:pass
+  {
+    category: 'cli-secret',
+    regex: /(--(?:password|passwd|token|api-key|apikey|secret|client-secret|auth-token)(?:=|\s+))([^\s"'`]{4,})/gi,
+    replace: (_m, g, ph) => `${g[0]}${ph}`,
+  },
+  {
+    category: 'cli-secret',
+    regex: /(\bcurl\s+[^\r\n]{0,120}-u\s+["']?)([^\s"'`:]+:[^\s"'`]+)(["']?)/gi,
+    replace: (_m, g, ph) => `${g[0]}${ph}${g[2]}`,
+  },
+  // JSON-style quoted key-value pairs: "password": "val", "apiKey": "val", "cookie": "sid=..."
   {
     category: 'kv-secret',
-    regex:
-      /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?session[_-]?token|db[_-]?password|database[_-]?password|password|passwd|passphrase|secret[_-]?key)\s*[:=]\s*["']?)([^\s"',;}\]]{6,512})(["']?)/gi,
-    replace: (_m, prefix, val, suffix, ph) => {
-      if (val.startsWith('[REDACTED:')) return `${prefix}${val}${suffix}`;
-      return `${prefix}${ph}${suffix}`;
+    regex: /(["'])([A-Za-z0-9_.-]{2,64})\1(\s*:\s*["'])([^"'\r\n]{4,})(["'])/g,
+    shouldRedact: (g) => isSensitiveKey(g[1]),
+    valueIndex: 3,
+    replace: (_m, g, ph) => `${g[0]}${g[1]}${g[0]}${g[2]}${ph}${g[4]}`,
+  },
+  // Unquoted / env-style key-value assignments: GITHUB_TOKEN=..., api_key=..., password=...
+  {
+    category: 'kv-secret',
+    regex: /\b([A-Za-z0-9_.-]{2,64})(\s*[:=]\s*["']?)([^\s"',;}&]{4,})(["']?)/g,
+    shouldRedact: (g) => {
+      if (!isSensitiveKey(g[0])) return false;
+      const val = g[2];
+      // Do not overwrite auth scheme keywords already handled by auth-header rule
+      if (/^(?:Bearer|Basic|Token|ApiKey|Digest)$/i.test(val)) return false;
+      return true;
     },
+    valueIndex: 2,
+    replace: (_m, g, ph) => `${g[0]}${g[1]}${ph}${g[3]}`,
   },
 ];
 
@@ -397,9 +525,11 @@ export function redactTextWithStats(text, options = {}) {
   }
 
   const maxStringLength =
-    Number.isInteger(options.maxStringLength) && options.maxStringLength > 0
-      ? options.maxStringLength
-      : DEFAULT_MAX_STRING_LENGTH;
+    options.maxStringLength === Infinity
+      ? Infinity
+      : Number.isInteger(options.maxStringLength) && options.maxStringLength > 0
+        ? options.maxStringLength
+        : DEFAULT_MAX_STRING_LENGTH;
 
   let working = text;
   if (working.length > maxStringLength) {
@@ -409,26 +539,28 @@ export function redactTextWithStats(text, options = {}) {
 
   const phFn = (category) => makePlaceholder(category, options.placeholder);
 
-  // 1. PEM private key blocks first (multiline, indexOf-based)
+  // 1. PEM private key blocks first (multiline, strictly O(n) line-bounded scan)
   working = redactPemBlocks(working, phFn, stats);
 
-  // 2. URL credentials and sensitive query params
-  working = redactUrls(working, phFn, stats);
+  // 2. URL credentials and sensitive query/form params
+  working = redactUrls(working, phFn, stats, options.placeholder);
 
   // 3. Pattern rules
   for (const rule of TEXT_RULES) {
     working = working.replace(rule.regex, (...args) => {
       const fullMatch = args[0];
-      if (fullMatch.includes('[REDACTED:')) return fullMatch;
+      const groups = args.slice(1, -2);
+      if (rule.shouldRedact && !rule.shouldRedact(groups)) {
+        return fullMatch;
+      }
+      const valToCheck =
+        typeof rule.valueIndex === 'number' ? groups[rule.valueIndex] : fullMatch;
+      if (isExactPlaceholder(valToCheck, options.placeholder)) {
+        return fullMatch;
+      }
       const ph = phFn(rule.category);
       recordHit(stats, rule.category);
-      if (rule.replace.length === 2) {
-        return rule.replace(fullMatch, ph);
-      }
-      if (rule.replace.length === 4) {
-        return rule.replace(fullMatch, args[1], args[2], ph);
-      }
-      return rule.replace(fullMatch, args[1], args[2], args[3], ph);
+      return rule.replace(fullMatch, groups, ph);
     });
   }
 
@@ -449,15 +581,30 @@ export function redactText(text, options = {}) {
   return redactTextWithStats(text, options).text;
 }
 
+function setSafeProperty(obj, key, value) {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, '__proto__', {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
+}
+
 /**
  * Recursively redact secrets from any JS value (strings, objects, arrays, Errors, Maps, Sets, URLs, Headers).
- * Enforces depth limits, node/entry budgets, and handles circular references safely.
+ * Enforces depth limits, node/entry budgets, aggregate char budgets, circular reference handling,
+ * and exception-safe property access (Proxies / throwing getters).
  *
  * @param {unknown} value
  * @param {object} [options]
  * @param {number} [options.maxDepth]
  * @param {number} [options.maxNodes]
  * @param {number} [options.maxStringLength]
+ * @param {number} [options.maxTotalChars]
  * @param {number} [options.maxArrayLength]
  * @param {number} [options.maxObjectKeys]
  * @param {string|((category: string) => string)} [options.placeholder]
@@ -472,6 +619,14 @@ export function redactValue(value, options = {}) {
     Number.isInteger(options.maxNodes) && options.maxNodes > 0
       ? options.maxNodes
       : DEFAULT_MAX_NODES;
+  const maxStringLength =
+    Number.isInteger(options.maxStringLength) && options.maxStringLength > 0
+      ? options.maxStringLength
+      : DEFAULT_MAX_STRING_LENGTH;
+  const maxTotalChars =
+    Number.isInteger(options.maxTotalChars) && options.maxTotalChars > 0
+      ? options.maxTotalChars
+      : DEFAULT_MAX_TOTAL_CHARS;
   const maxArrayLength =
     Number.isInteger(options.maxArrayLength) && options.maxArrayLength > 0
       ? options.maxArrayLength
@@ -484,19 +639,35 @@ export function redactValue(value, options = {}) {
   const phFn = (category) => makePlaceholder(category, options.placeholder);
   const ancestors = new WeakSet();
   let nodeCount = 0;
+  let totalChars = 0;
+
+  function redactBoundedString(str) {
+    nodeCount += 1;
+    if (nodeCount > maxNodes) {
+      return '[TRUNCATED:max-nodes]';
+    }
+    const remaining = maxTotalChars - totalChars;
+    if (remaining <= 0) {
+      return '[TRUNCATED:max-chars]';
+    }
+    const effectiveLimit = Math.min(maxStringLength, remaining);
+    const out = redactText(str, { ...options, maxStringLength: effectiveLimit });
+    totalChars += out.length;
+    return out;
+  }
 
   function visit(val, depth) {
     if (val === null || val === undefined) return val;
 
     const type = typeof val;
     if (type === 'string') {
-      return redactText(val, options);
+      return redactBoundedString(val);
     }
     if (type === 'number' || type === 'boolean' || type === 'bigint') {
       return val;
     }
     if (type === 'symbol') {
-      return val.toString();
+      return redactBoundedString(val.toString());
     }
     if (type === 'function') {
       return `[Function: ${val.name || 'anonymous'}]`;
@@ -514,20 +685,34 @@ export function redactValue(value, options = {}) {
       return '[Circular]';
     }
 
-    if (val instanceof Date) {
-      return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
-    }
-    if (val instanceof RegExp) {
-      return val.toString();
-    }
-    if (val instanceof URL) {
-      return redactText(val.toString(), options);
-    }
-    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(val)) {
-      return redactText(val.toString('utf8'), options);
-    }
-    if (ArrayBuffer.isView(val)) {
-      return `[${val.constructor?.name || 'TypedArray'} byteLength=${val.byteLength}]`;
+    // Handle boxed primitives safely (e.g. `new String(secret)`)
+    try {
+      if (val instanceof String) {
+        return redactBoundedString(val.valueOf());
+      }
+      if (val instanceof Number || val instanceof Boolean) {
+        return val.valueOf();
+      }
+      if (val instanceof Date) {
+        return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
+      }
+      if (val instanceof RegExp) {
+        return redactBoundedString(val.toString());
+      }
+      if (val instanceof URL) {
+        return redactBoundedString(val.toString());
+      }
+      if (typeof Buffer !== 'undefined' && Buffer.isBuffer(val)) {
+        const maxBytes = Math.min(val.length, maxStringLength * 4);
+        const sliced = val.length > maxBytes ? val.subarray(0, maxBytes) : val;
+        const suffix = val.length > maxBytes ? '...[TRUNCATED]' : '';
+        return redactBoundedString(sliced.toString('utf8')) + suffix;
+      }
+      if (ArrayBuffer.isView(val)) {
+        return `[${val.constructor?.name || 'TypedArray'} byteLength=${val.byteLength}]`;
+      }
+    } catch {
+      return '[Unreadable]';
     }
 
     ancestors.add(val);
@@ -540,7 +725,12 @@ export function redactValue(value, options = {}) {
             out['[TRUNCATED]'] = 'max-keys';
             break;
           }
-          out[k] = isSensitiveKey(k) ? phFn('sensitive-field') : redactText(v, options);
+          const safeKey = redactBoundedString(k);
+          setSafeProperty(
+            out,
+            safeKey,
+            isSensitiveKey(k) ? phFn('sensitive-field') : redactBoundedString(v),
+          );
           count += 1;
         }
         return out;
@@ -548,23 +738,39 @@ export function redactValue(value, options = {}) {
 
       if (val instanceof Error) {
         const out = {
-          name: val.name,
-          message: redactText(val.message || '', options),
+          name: redactBoundedString(String(val.name || 'Error')),
+          message: redactBoundedString(String(val.message || '')),
         };
         if (typeof val.stack === 'string') {
-          out.stack = redactText(val.stack, options);
+          out.stack = redactBoundedString(val.stack);
         }
         if (val.code !== undefined) {
-          out.code = typeof val.code === 'string' ? redactText(val.code, options) : val.code;
+          out.code = typeof val.code === 'string' ? redactBoundedString(val.code) : val.code;
         }
         if (val.cause !== undefined) {
           out.cause = visit(val.cause, depth + 1);
         }
-        for (const k of Object.keys(val)) {
+        let keys;
+        try {
+          keys = Object.keys(val);
+        } catch {
+          keys = [];
+        }
+        for (const k of keys) {
           if (k === 'name' || k === 'message' || k === 'stack' || k === 'code' || k === 'cause') {
             continue;
           }
-          out[k] = isSensitiveKey(k) ? phFn('sensitive-field') : visit(val[k], depth + 1);
+          const safeKey = redactBoundedString(k);
+          try {
+            const propVal = val[k];
+            setSafeProperty(
+              out,
+              safeKey,
+              isSensitiveKey(k) ? phFn('sensitive-field') : visit(propVal, depth + 1),
+            );
+          } catch {
+            setSafeProperty(out, safeKey, '[Unreadable]');
+          }
         }
         return out;
       }
@@ -573,7 +779,11 @@ export function redactValue(value, options = {}) {
         const len = Math.min(val.length, maxArrayLength);
         const out = new Array(len);
         for (let i = 0; i < len; i += 1) {
-          out[i] = visit(val[i], depth + 1);
+          try {
+            out[i] = visit(val[i], depth + 1);
+          } catch {
+            out[i] = '[Unreadable]';
+          }
         }
         if (val.length > maxArrayLength) {
           out.push(`[TRUNCATED:${val.length - maxArrayLength} more items]`);
@@ -590,9 +800,12 @@ export function redactValue(value, options = {}) {
             break;
           }
           const keyStr = typeof k === 'string' ? k : String(k);
-          out[keyStr] = isSensitiveKey(keyStr)
-            ? phFn('sensitive-field')
-            : visit(v, depth + 1);
+          const safeKey = redactBoundedString(keyStr);
+          setSafeProperty(
+            out,
+            safeKey,
+            isSensitiveKey(keyStr) ? phFn('sensitive-field') : visit(v, depth + 1),
+          );
           count += 1;
         }
         return out;
@@ -612,23 +825,38 @@ export function redactValue(value, options = {}) {
         return out;
       }
 
-      // Plain or custom object
-      const keys = Object.keys(val);
+      // Plain or custom object (exception-safe for Proxies and throwing getters)
+      let keys;
+      try {
+        keys = Object.keys(val);
+      } catch {
+        return '[Unreadable]';
+      }
+
       const out = {};
       const limit = Math.min(keys.length, maxObjectKeys);
       for (let i = 0; i < limit; i += 1) {
         const k = keys[i];
-        const fieldVal = val[k];
+        const safeKey = redactBoundedString(k);
+        let fieldVal;
+        try {
+          fieldVal = val[k];
+        } catch {
+          setSafeProperty(out, safeKey, '[Unreadable]');
+          continue;
+        }
         if (isSensitiveKey(k) && fieldVal !== null && fieldVal !== undefined && fieldVal !== '') {
-          out[k] = phFn('sensitive-field');
+          setSafeProperty(out, safeKey, phFn('sensitive-field'));
         } else {
-          out[k] = visit(fieldVal, depth + 1);
+          setSafeProperty(out, safeKey, visit(fieldVal, depth + 1));
         }
       }
       if (keys.length > maxObjectKeys) {
         out['[TRUNCATED]'] = `${keys.length - maxObjectKeys} more keys`;
       }
       return out;
+    } catch {
+      return '[Unreadable]';
     } finally {
       ancestors.delete(val);
     }
@@ -679,114 +907,161 @@ export function createRedactingLogger(sink = console, options = {}) {
  * Create a stateful streaming redactor that catches secrets split across arbitrary chunk boundaries.
  *
  * Strategy:
- * - Tracks multi-chunk PEM private key blocks directly so arbitrarily large keys spanning
- *   many chunks are completely redacted in O(n) time and O(1) memory.
- * - Maintains a bounded overlap tail (`overlapSize`, default 256 chars) so tokens, URLs,
- *   JWTs, and auth headers split across adjacent chunks are reassembled before redaction.
- * - Call `push(chunk)` for each incoming chunk and `flush()` at end-of-stream.
+ * - Tracks multi-chunk PEM private key blocks (skipping non-private PEM blocks like CERTIFICATE
+ *   and exiting immediately if an unterminated PEM header is followed by non-PEM log lines).
+ * - Never truncates stream data at `maxStringLength`.
+ * - Splits only at newline boundaries (or whitespace if a single line exceeds `maxLineHold`),
+ *   holding back a bounded tail (`overlapSize`, default 2048 chars) so secrets split across
+ *   chunks are reassembled before redaction.
  *
  * @param {object} [options]
- * @param {number} [options.overlapSize=256]
+ * @param {number} [options.overlapSize=2048]
+ * @param {number} [options.maxLineHold=16384]
  * @param {number} [options.maxPemBytes=131072]
  * @param {string|((category: string) => string)} [options.placeholder]
  * @returns {{ push: (chunk: string) => string, flush: () => string }}
  */
 export function createStreamRedactor(options = {}) {
   const overlapSize =
-    Number.isInteger(options.overlapSize) && options.overlapSize >= 32
+    Number.isInteger(options.overlapSize) && options.overlapSize >= 128
       ? options.overlapSize
       : DEFAULT_STREAM_OVERLAP;
+  const maxLineHold =
+    Number.isInteger(options.maxLineHold) && options.maxLineHold >= overlapSize
+      ? options.maxLineHold
+      : Math.max(DEFAULT_STREAM_MAX_LINE_HOLD, overlapSize * 2);
   const maxPemBytes =
     Number.isInteger(options.maxPemBytes) && options.maxPemBytes >= 1024
       ? options.maxPemBytes
       : DEFAULT_STREAM_MAX_PEM_BYTES;
   const phFn = (category) => makePlaceholder(category, options.placeholder);
+  const streamTextOpts = { ...options, maxStringLength: Infinity };
 
   let buffer = '';
   let inPemBlock = false;
   let pemExpectedEnd = '';
   let pemBytesSeen = 0;
-
-  function findSafeSplitIndex(text, targetSplit) {
-    // Prefer splitting at whitespace or newline near targetSplit so we don't cut a token in half
-    let idx = targetSplit;
-    const minIdx = Math.max(0, targetSplit - 64);
-    while (idx > minIdx) {
-      const ch = text[idx - 1];
-      if (ch === '\n' || ch === ' ' || ch === '\t') {
-        return idx;
-      }
-      idx -= 1;
-    }
-    return targetSplit;
-  }
+  let pemBlankLines = 0;
 
   function processPemState() {
     let emitted = '';
+    let searchFrom = 0;
+
     while (buffer.length > 0) {
       if (inPemBlock) {
-        const endIdx = buffer.indexOf(pemExpectedEnd);
-        if (endIdx !== -1) {
-          buffer = buffer.slice(endIdx + pemExpectedEnd.length);
+        const nlIdx = buffer.indexOf('\n');
+        if (nlIdx === -1) {
+          // Wait for complete line unless buffer is huge
+          if (buffer.includes(pemExpectedEnd)) {
+            const endIdx = buffer.indexOf(pemExpectedEnd);
+            buffer = buffer.slice(endIdx + pemExpectedEnd.length);
+            inPemBlock = false;
+            pemExpectedEnd = '';
+            pemBytesSeen = 0;
+            pemBlankLines = 0;
+            searchFrom = 0;
+            continue;
+          }
+          if (buffer.length > maxPemBytes) {
+            inPemBlock = false;
+            pemExpectedEnd = '';
+            pemBytesSeen = 0;
+            pemBlankLines = 0;
+            searchFrom = 0;
+            break;
+          }
+          break;
+        }
+
+        const rawLine = buffer.slice(0, nlIdx);
+        const trimmed = rawLine.trim();
+
+        if (trimmed === pemExpectedEnd || trimmed.startsWith(pemExpectedEnd)) {
+          const endPos = rawLine.indexOf(pemExpectedEnd) + pemExpectedEnd.length;
+          buffer = buffer.slice(endPos);
           inPemBlock = false;
           pemExpectedEnd = '';
           pemBytesSeen = 0;
+          pemBlankLines = 0;
+          searchFrom = 0;
           continue;
         }
-        // Keep only enough tail to match pemExpectedEnd if it arrives split across chunks
-        const keep = Math.max(pemExpectedEnd.length, 64);
-        if (buffer.length > keep) {
-          const dropped = buffer.length - keep;
-          pemBytesSeen += dropped;
-          buffer = buffer.slice(dropped);
+
+        if (trimmed.length === 0) {
+          pemBlankLines += 1;
+          pemBytesSeen += nlIdx + 1;
+          buffer = buffer.slice(nlIdx + 1);
+          if (pemBlankLines > 1 || pemBytesSeen > maxPemBytes) {
+            inPemBlock = false;
+            pemExpectedEnd = '';
+            pemBytesSeen = 0;
+            pemBlankLines = 0;
+            searchFrom = 0;
+          }
+          continue;
         }
-        if (pemBytesSeen > maxPemBytes) {
-          // Safety valve: exit PEM mode if an unclosed BEGIN header was followed by huge non-PEM data
-          inPemBlock = false;
-          pemExpectedEnd = '';
-          pemBytesSeen = 0;
+
+        if (isPemBodyLine(trimmed) && pemBytesSeen <= maxPemBytes) {
+          pemBytesSeen += nlIdx + 1;
+          buffer = buffer.slice(nlIdx + 1);
+          continue;
         }
-        break;
+
+        // Non-PEM line encountered: exit PEM mode without consuming this line
+        inPemBlock = false;
+        pemExpectedEnd = '';
+        pemBytesSeen = 0;
+        pemBlankLines = 0;
+        searchFrom = 0;
+        continue;
       }
 
-      const beginIdx = buffer.indexOf(PEM_BEGIN_PREFIX);
+      const beginIdx = buffer.indexOf(PEM_BEGIN_PREFIX, searchFrom);
       if (beginIdx === -1) {
         break;
       }
 
+      const nlAfterBegin = buffer.indexOf('\n', beginIdx);
       const headerEndIdx = buffer.indexOf('-----', beginIdx + PEM_BEGIN_PREFIX.length);
+
       if (headerEndIdx === -1) {
-        // Incomplete header at end of buffer; wait for more data unless it's clearly too long
-        if (buffer.length - beginIdx > 128) {
-          break;
+        // Incomplete header at end of buffer; wait for more data if within header length
+        if (nlAfterBegin === -1 && buffer.length - beginIdx <= 96) {
+          return { emitted, waitingForHeader: true };
         }
-        // Emit everything before beginIdx (keeping overlap)
-        if (beginIdx > overlapSize) {
-          const safeCut = findSafeSplitIndex(buffer, beginIdx - overlapSize);
-          emitted += redactText(buffer.slice(0, safeCut), options);
-          buffer = buffer.slice(safeCut);
-        }
-        return { emitted, waitingForHeader: true };
+        searchFrom = beginIdx + PEM_BEGIN_PREFIX.length;
+        continue;
+      }
+
+      if (nlAfterBegin !== -1 && headerEndIdx > nlAfterBegin) {
+        // Stray `-----BEGIN foo\n...`: skip past `-----BEGIN ` and keep scanning
+        searchFrom = beginIdx + PEM_BEGIN_PREFIX.length;
+        continue;
       }
 
       const headerLine = buffer.slice(beginIdx, headerEndIdx + 5);
-      if (!headerLine.endsWith(PEM_PRIVATE_SUFFIX) || headerLine.includes('\n')) {
-        // Not a private key header; let normal processing handle it
-        break;
+      if (!isPrivatePemHeader(headerLine)) {
+        // Non-private PEM block (e.g. CERTIFICATE): advance past it and keep scanning!
+        searchFrom = headerEndIdx + 5;
+        continue;
       }
 
       // Redact everything before the PEM block and emit the placeholder immediately
       const before = buffer.slice(0, beginIdx);
       if (before.length > 0) {
-        emitted += redactText(before, options);
+        emitted += redactText(before, streamTextOpts);
       }
       emitted += phFn('private-key');
 
       const keyLabel = headerLine.slice(PEM_BEGIN_PREFIX.length, -5);
       pemExpectedEnd = `${PEM_END_PREFIX}${keyLabel}-----`;
       buffer = buffer.slice(headerEndIdx + 5);
+      if (buffer.startsWith('\r\n')) buffer = buffer.slice(2);
+      else if (buffer.startsWith('\n')) buffer = buffer.slice(1);
       inPemBlock = true;
       pemBytesSeen = 0;
+      pemBlankLines = 0;
+      searchFrom = 0;
     }
 
     return { emitted, waitingForHeader: false };
@@ -802,30 +1077,32 @@ export function createStreamRedactor(options = {}) {
         return pemEmitted;
       }
 
-      if (buffer.length <= overlapSize * 2) {
+      if (buffer.length <= overlapSize) {
         return pemEmitted;
       }
 
-      // Redact the full buffer first so any secret straddling the cut point is redacted,
-      // then emit the safe prefix while keeping an overlap tail for the next chunk.
-      const cut = findSafeSplitIndex(buffer, buffer.length - overlapSize);
-      const head = buffer.slice(0, cut);
-      const tail = buffer.slice(cut);
-
-      // Check if redacting the combined buffer changes anything across the boundary
-      const combinedRedacted = redactText(buffer, options);
-      const headRedacted = redactText(head, options);
-
-      if (combinedRedacted.startsWith(headRedacted)) {
-        buffer = tail;
-        return pemEmitted + headRedacted;
+      // Prefer splitting at the last newline before (buffer.length - overlapSize)
+      // so multi-hundred-char tokens/cookies/JWTs on a line are never cut in half.
+      const safeLimit = buffer.length - overlapSize;
+      const lastNl = buffer.lastIndexOf('\n', safeLimit);
+      if (lastNl !== -1) {
+        const cut = lastNl + 1;
+        const head = buffer.slice(0, cut);
+        buffer = buffer.slice(cut);
+        return pemEmitted + redactText(head, streamTextOpts);
       }
 
-      // A secret straddled the boundary: emit the redacted prefix up to the overlap from the end
-      const safeOutLen = Math.max(0, combinedRedacted.length - overlapSize);
-      const outCut = findSafeSplitIndex(combinedRedacted, safeOutLen);
-      buffer = combinedRedacted.slice(outCut);
-      return pemEmitted + combinedRedacted.slice(0, outCut);
+      // No newline yet: hold the line up to maxLineHold so long single-line secrets stay intact
+      if (buffer.length <= maxLineHold) {
+        return pemEmitted;
+      }
+
+      // Single line exceeded maxLineHold: redact the whole buffer and keep a small trailing overlap
+      const redacted = redactText(buffer, streamTextOpts);
+      const cut = Math.max(0, redacted.length - Math.min(overlapSize, 256));
+      const head = redacted.slice(0, cut);
+      buffer = redacted.slice(cut);
+      return pemEmitted + head;
     },
 
     flush() {
@@ -833,11 +1110,12 @@ export function createStreamRedactor(options = {}) {
         inPemBlock = false;
         pemExpectedEnd = '';
         pemBytesSeen = 0;
+        pemBlankLines = 0;
         buffer = '';
         return '';
       }
       if (buffer.length === 0) return '';
-      const out = redactText(buffer, options);
+      const out = redactText(buffer, streamTextOpts);
       buffer = '';
       return out;
     },

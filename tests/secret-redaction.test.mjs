@@ -331,3 +331,199 @@ test('createRedactingLogger, redactLogArgs, and redactToolOutput sanitize logs a
   const args = redactLogArgs(['msg', { password: 'fake-pwd-999' }]);
   assert.equal(args[1].password, '[REDACTED:sensitive-field]');
 });
+
+test('redacts long tokens (>300 chars) and long JWTs (>1100 chars) without length-cap bypass', () => {
+  const longGhp = 'ghp_' + 'A'.repeat(320);
+  const longJwt =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' +
+    'eyJ' +
+    'B'.repeat(1200) +
+    '.' +
+    'C'.repeat(64);
+  const longCookie = 'Cookie: sid=' + 'D'.repeat(1200);
+  const longQuery = 'https://api.example.test/x?token=' + 'E'.repeat(700);
+
+  const out = redactText([longGhp, longJwt, longCookie, longQuery].join('\n'));
+  assert.ok(!out.includes('A'.repeat(50)));
+  assert.ok(!out.includes('B'.repeat(50)));
+  assert.ok(!out.includes('D'.repeat(50)));
+  assert.ok(!out.includes('E'.repeat(50)));
+});
+
+test('redacts JSON key-value pairs, env vars, CLI flags, Basic auth, and Telegram bot URLs', () => {
+  const input = [
+    JSON.stringify({
+      password: 'fake-json-password-123',
+      apiKey: 'fake-json-apikey-456',
+      token: 'fake-json-token-789',
+      cookie: 'sid=fake-json-cookie-abc',
+      maxTokens: 2048,
+    }),
+    'GITHUB_TOKEN=fake-env-gh-token-12345',
+    'OPENAI_API_KEY=fake-env-openai-12345',
+    'MY_SECRET=fake-env-secret-12345',
+    'cmd --password fake-cli-pass --token=fake-cli-tok',
+    'curl -s -u fakeuser:fakepass https://api.example.test',
+    'auth: Basic ZmFrZTp0ZXN0cGFzc3dvcmQ=',
+    `https://api.telegram.org/bot${FAKE_TELEGRAM_TOKEN}/getMe`,
+  ].join('\n');
+
+  const out = redactText(input);
+  for (const leak of [
+    'fake-json-password-123',
+    'fake-json-apikey-456',
+    'fake-json-token-789',
+    'fake-json-cookie-abc',
+    'fake-env-gh-token-12345',
+    'fake-env-openai-12345',
+    'fake-env-secret-12345',
+    'fake-cli-pass',
+    'fake-cli-tok',
+    'fakeuser:fakepass',
+    'ZmFrZTp0ZXN0cGFzc3dvcmQ=',
+    FAKE_TELEGRAM_TOKEN,
+  ]) {
+    assert.ok(!out.includes(leak), `expected to redact: ${leak}`);
+  }
+  assert.ok(out.includes('"maxTokens":2048'));
+});
+
+test('isSensitiveKey catches provider *_TOKEN, *_KEY, cookies, auth, jwt, and pass', () => {
+  for (const k of [
+    'GITHUB_TOKEN',
+    'NPM_TOKEN',
+    'SECRET_KEY',
+    'secretAccessKey',
+    'accessKey',
+    'x-csrf-token',
+    'cookies',
+    'auth',
+    'jwt',
+    'slackToken',
+    'sessionKey',
+    'pass',
+  ]) {
+    assert.equal(isSensitiveKey(k), true, `expected ${k} to be sensitive`);
+  }
+});
+
+test('handles PGP private key blocks, stray BEGIN headers, and JSON-escaped PEM blocks', () => {
+  const beginPgp = '-----BEGIN ' + 'PGP PRIVATE KEY BLOCK-----';
+  const endPgp = '-----END ' + 'PGP PRIVATE KEY BLOCK-----';
+  const pgp = `${beginPgp}\nVersion: Test\n\nlQOYBGfakePgpBody0123456789abcdef\n=abcd\n${endPgp}`;
+  const outPgp = redactText(pgp);
+  assert.equal(outPgp, '[REDACTED:private-key]');
+
+  const beginPriv = '-----BEGIN ' + 'PRIVATE KEY-----';
+  const endPriv = '-----END ' + 'PRIVATE KEY-----';
+  const stray = `-----BEGIN foo\n${beginPriv}\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY=\n${endPriv}`;
+  const outStray = redactText(stray);
+  assert.ok(!outStray.includes('MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY'));
+  assert.ok(outStray.includes('[REDACTED:private-key]'));
+
+  const escaped = `{"key":"${beginPriv}\\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY=\\nshort="}`;
+  const outEscaped = redactText(escaped);
+  assert.ok(!outEscaped.includes('MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY'));
+  assert.ok(!outEscaped.includes('short='));
+});
+
+test('handles URLs with unencoded @ in password, form bodies, and percent-encoded query keys', () => {
+  const u1 = redactText('https://user:p@ss@host.example.test/x');
+  assert.equal(u1, 'https://[REDACTED:url-credentials]@host.example.test/x');
+
+  const form = redactText('api_key=fakeformkey123&page=1;access-token=faketok456&api%5Fkey=fakeenc789');
+  assert.ok(!form.includes('fakeformkey123'));
+  assert.ok(!form.includes('faketok456'));
+  assert.ok(!form.includes('fakeenc789'));
+  assert.ok(form.includes('page=1'));
+});
+
+test('redactValue never throws on throwing getters or revoked Proxies and handles special shapes', () => {
+  const throwingObj = {
+    ok: 'safe',
+    get boom() {
+      throw new Error('getter exploded');
+    },
+  };
+  const { proxy: revoked, revoke } = Proxy.revocable({ a: 1 }, {});
+  revoke();
+
+  const protoObj = Object.create(null);
+  protoObj.__proto__ = 'fake-proto-value';
+  protoObj[FAKE_GITHUB_TOKEN] = 'value-under-secret-key';
+
+  const res = redactValue({
+    throwingObj,
+    revoked,
+    protoObj,
+    boxed: new String(FAKE_OPENAI_KEY),
+    sym: Symbol(FAKE_SLACK_TOKEN),
+    bigBuf: Buffer.from(`buf ${FAKE_STRIPE_KEY} ` + 'x'.repeat(2000)),
+  }, { maxStringLength: 100 });
+
+  assert.equal(res.throwingObj.ok, 'safe');
+  assert.equal(res.throwingObj.boom, '[Unreadable]');
+  assert.equal(res.revoked, '[Unreadable]');
+  assert.equal(Object.getOwnPropertyDescriptor(res.protoObj, '__proto__')?.value, 'fake-proto-value');
+  assert.ok(!Object.keys(res.protoObj).some((k) => k.includes(FAKE_GITHUB_TOKEN)));
+  assert.equal(res.boxed, '[REDACTED:api-key]');
+  assert.ok(!res.sym.includes(FAKE_SLACK_TOKEN));
+  assert.ok(!res.bigBuf.includes(FAKE_STRIPE_KEY));
+});
+
+test('createStreamRedactor handles long secrets, cert-then-key bundles, >64KB pushes, and unterminated PEMs', () => {
+  // 1. Long secrets split across small chunks (no tail leak)
+  const longCookie = 'Cookie: sid=' + 'X'.repeat(600);
+  const longJwt =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ' + 'Y'.repeat(1200) + '.FakeSig0123456789';
+  const payload = `${longCookie}\n${longJwt}\nnormal-line\n`;
+  const s1 = createStreamRedactor({ overlapSize: 128 });
+  let out1 = '';
+  for (let i = 0; i < payload.length; i += 37) {
+    out1 += s1.push(payload.slice(i, i + 37));
+  }
+  out1 += s1.flush();
+  assert.ok(!out1.includes('X'.repeat(20)));
+  assert.ok(!out1.includes('Y'.repeat(20)));
+  assert.ok(out1.includes('normal-line'));
+
+  // 2. Cert-then-key bundle split across chunks
+  const beginCert = '-----BEGIN ' + 'CERTIFICATE-----';
+  const endCert = '-----END ' + 'CERTIFICATE-----';
+  const beginKey = '-----BEGIN ' + 'PRIVATE KEY-----';
+  const endKey = '-----END ' + 'PRIVATE KEY-----';
+  const bundle = `${beginCert}\nMIIBCertData123456\n${endCert}\n${beginKey}\nMIIBFakeKeySecret999\n${endKey}\ndone\n`;
+  const s2 = createStreamRedactor({ overlapSize: 128 });
+  let out2 = '';
+  for (let i = 0; i < bundle.length; i += 19) {
+    out2 += s2.push(bundle.slice(i, i + 19));
+  }
+  out2 += s2.flush();
+  assert.ok(out2.includes('MIIBCertData123456'));
+  assert.ok(!out2.includes('MIIBFakeKeySecret999'));
+  assert.ok(out2.includes('[REDACTED:private-key]'));
+  assert.ok(out2.includes('done'));
+
+  // 3. >64KB push is NOT truncated
+  const s3 = createStreamRedactor();
+  const bigChunk = ('safe log line 0123456789\n').repeat(4000); // ~100KB
+  const out3 = s3.push(bigChunk) + s3.flush();
+  assert.equal(out3.length, bigChunk.length);
+
+  // 4. Unterminated PEM header followed by ordinary log lines does NOT swallow logs
+  const s4 = createStreamRedactor();
+  const unterminated = `${beginKey}\nMIIBFakeTruncatedBody==\n2026-12-29 INFO server healthy\n`;
+  const out4 = s4.push(unterminated) + s4.flush();
+  assert.ok(!out4.includes('MIIBFakeTruncatedBody'));
+  assert.ok(out4.includes('2026-12-29 INFO server healthy'));
+});
+
+test('redactPemBlocks stays strictly linear on 500KB of repeated unclosed BEGIN headers', () => {
+  const beginPriv = '-----BEGIN ' + 'PRIVATE KEY-----\n';
+  const repeated = beginPriv.repeat(18000); // ~500KB
+  const start = performance.now();
+  const out = redactText(repeated, { maxStringLength: 600000 });
+  const elapsedMs = performance.now() - start;
+  assert.ok(out.includes('[REDACTED:private-key]'));
+  assert.ok(elapsedMs < 250, `Expected linear-time PEM scan (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+});
