@@ -538,7 +538,11 @@ export function renderUsagePanel(container, controller, options = {}) {
       filterBtn.addEventListener('click', () => { void controller.openForConversation(item.conversationId); });
       right.append(filterBtn);
     }
-    if (options.onSelectConversation && item.conversationId !== 'unassigned') {
+    if (
+      options.onSelectConversation
+      && item.conversationId !== 'unassigned'
+      && (!options.canOpenConversation || options.canOpenConversation(item.conversationId))
+    ) {
       const openBtn = makeEl(doc, 'button', { type: 'button', class: 'ghost', text: t('Abrir') });
       openBtn.addEventListener('click', () => { options.onSelectConversation(item.conversationId); });
       right.append(openBtn);

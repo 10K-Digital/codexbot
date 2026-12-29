@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import {
   SCHEMA_VERSION,
@@ -138,10 +137,8 @@ export function queryUsageDashboard(filePath, options = {}) {
   const untilMs = nowMs;
 
   const resolvedPath = path.resolve(filePath);
-  const ledgerExists = fs.existsSync(resolvedPath);
-  const { events, stats } = ledgerExists
-    ? readUsageLedger(resolvedPath, options.readOptions ?? {})
-    : { events: [], stats: { filesRead: 0, linesRead: 0, validEvents: 0, invalidEvents: 0, skippedLines: 0 } };
+  const { events, stats } = readUsageLedger(resolvedPath, options.readOptions ?? {});
+  const ledgerExists = (stats.filesRead ?? 0) > 0;
 
   // Events within the selected period (used to populate available filter options)
   const periodEvents = events.filter((event) => {
@@ -282,10 +279,10 @@ export function queryUsageDashboard(filePath, options = {}) {
     anomalies,
     meta: {
       ledgerExists,
-      filesRead: stats.filesRead,
-      validEvents: stats.validEvents,
-      invalidEvents: stats.invalidEvents,
-      skippedLines: stats.skippedLines,
+      filesRead: stats.filesRead ?? 0,
+      validEvents: stats.validEvents ?? 0,
+      corruptedLines: stats.corruptedLines ?? 0,
+      duplicateEvents: stats.duplicateEvents ?? 0,
       bucketsTruncated,
       anomaliesTruncated: totalAnomalies > MAX_ANOMALIES,
       totalAnomalies,
