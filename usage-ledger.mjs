@@ -349,12 +349,10 @@ function tryBreakStaleLock(lockPath) {
   const meta = readLockMeta(lockPath);
   if (!isStaleLockMeta(meta)) return;
 
-  // Serialize recovery per stale inode and time epoch bucket.
-  // Contenders never unlink another contender's recovery marker, so at most one
-  // contender per epoch can unlink the stale lock, and a crashed recoverer is
-  // automatically superseded in the next epoch without an orphaned-lock deadlock.
-  const epochBucket = Math.floor(Date.now() / LOCK_STALE_MS);
-  const recoverPath = `${lockPath}.recover.${meta.stat.dev}.${meta.stat.ino}.${epochBucket}`;
+  // Serialize recovery strictly per stale (dev, ino) across all time.
+  // Because no contender ever unlinks another contender's marker and the marker
+  // is unique to the stale inode, at most one contender can ever unlink it.
+  const recoverPath = `${lockPath}.recover.${meta.stat.dev}.${meta.stat.ino}`;
   let recoverFd = null;
   try {
     recoverFd = fs.openSync(recoverPath, 'wx', 0o600);
