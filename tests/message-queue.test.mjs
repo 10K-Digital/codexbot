@@ -327,3 +327,79 @@ test('detects failed job even when a later job in the same conversation complete
  assert.equal(r2.pausedNow,false);
  assert.equal(queue.get('agent-a').paused,false);
 });
+
+test('expires stale sending lease even when storage content has not changed',async()=>{
+ let clock=1000;
+ const storage=memoryStorage();
+ const ids=makeIds();
+ const tab1=createMessageQueue({storage,idGenerator:ids,now:()=>clock});
+ const tab2=createMessageQueue({storage,idGenerator:ids,now:()=>clock});
+
+ tab1.enqueue('agent-a',{text:'Stuck in closed tab'});
+ // Tab 1 starts dispatch and never resolves (simulating closed tab)
+ void tab1.dispatchNext('agent-a',()=>new Promise(()=>{}),{jobs:[],connected:true,ready:true});
+
+ // Tab 2 sees active lease at t=1000
+ assert.equal(tab2.get('agent-a').items[0].status,'sending');
+ assert.equal(tab2.canDispatchNext('agent-a',{jobs:[],connected:true,ready:true}),false);
+
+ // Advance clock past 30s lease without any storage change
+ clock+=31000;
+ const recovered=tab2.get('agent-a');
+ assert.equal(recovered.items[0].status,'pending');
+ assert.equal(recovered.paused,true);
+ assert.equal(recovered.pauseReason,'error');
+});
+
+test('blocks cross-tab dispatch while another tab is editing and waits for recently dispatched job',async()=>{
+ let clock=5000;
+ const storage=memoryStorage();
+ const ids=makeIds();
+ const tab1=createMessageQueue({storage,idGenerator:ids,now:()=>clock});
+ const tab2=createMessageQueue({storage,idGenerator:ids,now:()=>clock});
+
+ const first=tab1.enqueue('agent-a',{text:'First'});
+ const second=tab1.enqueue('agent-a',{text:'Second'});
+
+ // Tab 1 starts editing first item -> Tab 2 must not dispatch it
+ tab1.setEditing('agent-a',first.id);
+ assert.equal(tab2.canDispatchNext('agent-a',{jobs:[],connected:true,ready:true}),false);
+
+ // Tab 1 finishes editing -> Tab 1 dispatches first item returning jobId 'j-new'
+ tab1.edit('agent-a',first.id,{text:'First edited'});
+ const res=await tab1.dispatchNext('agent-a',async()=>({jobId:'j-new'}),{jobs:[],connected:true,ready:true});
+ assert.equal(res.dispatched,true);
+
+ // Tab 2 still has stale empty jobs snapshot -> must wait for 'j-new' instead of dispatching second immediately
+ assert.equal(tab2.canDispatchNext('agent-a',{jobs:[],connected:true,ready:true}),false);
+
+ // Once 'j-new' appears as completed and reconciled, Tab 2 can dispatch second
+ tab2.reconcileWithJobs('agent-a',[{id:'j-new',agentId:'agent-a',status:'completed'}]);
+ assert.equal(tab2.canDispatchNext('agent-a',{jobs:[{id:'j-new',agentId:'agent-a',status:'completed'}],connected:true,ready:true}),true);
+ assert.equal(tab2.get('agent-a').items[0].id,second.id);
+});
+
+test('ignores historical failures from before queue creation and rolls back pause/clear on storage error',()=>{
+ const baseTime=Date.parse('2026-12-29T12:00:00Z');
+ let failWrites=false;
+ const store=memoryStorage();
+ const flakyStorage={
+  getItem:k=>store.getItem(k),
+  setItem:(k,v)=>{if(failWrites)throw Error('DiskFull');store.setItem(k,v);},
+  removeItem:k=>{if(failWrites)throw Error('DiskFull');store.removeItem(k);}
+ };
+ const queue=createMessageQueue({storage:flakyStorage,idGenerator:makeIds(),now:()=>baseTime});
+ queue.enqueue('agent-a',{text:'Fresh queue item'});
+
+ // Historical failure from 1 hour earlier must not pause the new queue
+ const oldFailure=[{id:'old-1',agentId:'agent-a',status:'failed',error:'Old error',finishedAt:'2026-12-29T11:00:00Z'}];
+ assert.equal(queue.reconcileWithJobs('agent-a',oldFailure).pausedNow,false);
+ assert.equal(queue.get('agent-a').paused,false);
+
+ // Storage failure on pause/clear throws and rolls back in-memory state
+ failWrites=true;
+ assert.throws(()=>queue.pause('agent-a','manual'),/DiskFull/);
+ assert.equal(queue.get('agent-a').paused,false);
+ assert.throws(()=>queue.clear('agent-a'),/DiskFull/);
+ assert.equal(queue.get('agent-a').items.length,1);
+});

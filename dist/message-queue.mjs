@@ -1,10 +1,16 @@
 const STORAGE_KEY='equipe-message-queue';
 const ACTIVE_JOB_STATUSES=new Set(['queued','running','waiting']);
 const CLAIM_TTL_MS=30000;
-const MAX_HANDLED_JOBS=50;
+const EDIT_TTL_MS=60000;
+const DISPATCH_SETTLE_MS=5000;
 
 function conversationOf(job){
  return job?.conversationId||job?.agentId||'';
+}
+
+function jobTimestamp(job){
+ const ts=Date.parse(job?.finishedAt||job?.createdAt||'');
+ return Number.isFinite(ts)?ts:0;
 }
 
 export function isConversationBusy(jobs,conversationId){
@@ -19,19 +25,26 @@ function normalizeAttachments(files){
   .map(f=>({id:f.id,name:f.name||'',mime:f.mime||'',size:Number(f.size)||0}));
 }
 
-function emptyQueue(){
+function emptyQueue(nowMs=Date.now()){
  return {
   items:[],
+  createdAt:nowMs,
   paused:false,
   pauseReason:null,
   pauseDetail:null,
   inFlightId:null,
-  handledTerminalJobIds:[]
+  editingItemId:null,
+  editingOwner:null,
+  editingUntil:0,
+  lastDispatchedJobId:null,
+  lastDispatchedAt:0,
+  handledTerminalJobIds:[],
+  handledThroughAt:0
  };
 }
 
 function sanitizeStoredQueue(raw,{isInitialLoad=false,nowMs=Date.now(),tabId=''}={}){
- const next=emptyQueue();
+ const next=emptyQueue(Number(raw?.createdAt)||nowMs);
  if(!raw||typeof raw!=='object')return next;
  const items=Array.isArray(raw.items)?raw.items:[];
  let hadStaleInFlight=false;
@@ -43,10 +56,10 @@ function sanitizeStoredQueue(raw,{isInitialLoad=false,nowMs=Date.now(),tabId=''}
   const isSending=item.status==='sending';
   const claimOwner=typeof item.claimOwner==='string'&&item.claimOwner?item.claimOwner:null;
   const claimUntil=Number(item.claimUntil)||0;
-  const activeOtherTabClaim=!isInitialLoad&&isSending&&claimOwner&&claimOwner!==tabId&&claimUntil>nowMs;
-  if(isInitialLoad&&isSending)hadStaleInFlight=true;
-  const status=activeOtherTabClaim?'sending':'pending';
-  if(activeOtherTabClaim)next.inFlightId=item.id;
+  const activeClaim=!isInitialLoad&&isSending&&claimOwner&&claimUntil>nowMs;
+  if(isSending&&!activeClaim)hadStaleInFlight=true;
+  const status=activeClaim?'sending':'pending';
+  if(activeClaim)next.inFlightId=item.id;
   next.items.push({
    id:typeof item.id==='string'&&item.id?item.id:crypto.randomUUID(),
    text,
@@ -54,8 +67,8 @@ function sanitizeStoredQueue(raw,{isInitialLoad=false,nowMs=Date.now(),tabId=''}
    createdAt:Number(item.createdAt)||nowMs,
    updatedAt:item.updatedAt?Number(item.updatedAt):null,
    status,
-   claimOwner:activeOtherTabClaim?claimOwner:null,
-   claimUntil:activeOtherTabClaim?claimUntil:0,
+   claimOwner:activeClaim?claimOwner:null,
+   claimUntil:activeClaim?claimUntil:0,
    lastError:typeof item.lastError==='string'&&item.lastError?item.lastError:null
   });
  }
@@ -69,10 +82,21 @@ function sanitizeStoredQueue(raw,{isInitialLoad=false,nowMs=Date.now(),tabId=''}
    next.pauseReason=['error','cancelled','manual'].includes(raw.pauseReason)?raw.pauseReason:'manual';
    next.pauseDetail=typeof raw.pauseDetail==='string'&&raw.pauseDetail?raw.pauseDetail:null;
   }
+  const editingUntil=Number(raw.editingUntil)||0;
+  if(!isInitialLoad&&typeof raw.editingItemId==='string'&&raw.editingItemId&&editingUntil>nowMs&&next.items.some(i=>i.id===raw.editingItemId)){
+   next.editingItemId=raw.editingItemId;
+   next.editingOwner=typeof raw.editingOwner==='string'?raw.editingOwner:null;
+   next.editingUntil=editingUntil;
+  }
+  if(typeof raw.lastDispatchedJobId==='string'&&raw.lastDispatchedJobId){
+   next.lastDispatchedJobId=raw.lastDispatchedJobId;
+   next.lastDispatchedAt=Number(raw.lastDispatchedAt)||0;
+  }
   const ids=Array.isArray(raw.handledTerminalJobIds)
    ?raw.handledTerminalJobIds.filter(id=>typeof id==='string'&&id)
    :(typeof raw.handledTerminalJobId==='string'&&raw.handledTerminalJobId?[raw.handledTerminalJobId]:[]);
-  next.handledTerminalJobIds=ids.slice(-MAX_HANDLED_JOBS);
+  next.handledTerminalJobIds=[...new Set(ids)];
+  next.handledThroughAt=Number(raw.handledThroughAt)||0;
  }
  return next;
 }
@@ -98,24 +122,64 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
      claimUntil:item.claimUntil||0,
      lastError:item.lastError
     })),
+    createdAt:q.createdAt,
     paused:q.paused,
     pauseReason:q.pauseReason,
     pauseDetail:q.pauseDetail,
-    handledTerminalJobIds:q.handledTerminalJobIds.slice(-MAX_HANDLED_JOBS)
+    editingItemId:q.editingItemId||null,
+    editingOwner:q.editingOwner||null,
+    editingUntil:q.editingUntil||0,
+    lastDispatchedJobId:q.lastDispatchedJobId||null,
+    lastDispatchedAt:q.lastDispatchedAt||0,
+    handledTerminalJobIds:q.handledTerminalJobIds,
+    handledThroughAt:q.handledThroughAt||0
    };
   }
   return Object.keys(data).length?JSON.stringify(data):'';
  }
 
+ function expireStaleLeases(){
+  const nowMs=now();
+  let changed=false;
+  for(const q of queues.values()){
+   if(q.editingItemId&&q.editingUntil<=nowMs){
+    q.editingItemId=null;
+    q.editingOwner=null;
+    q.editingUntil=0;
+    changed=true;
+   }
+   for(const item of q.items){
+    if(item.status==='sending'&&item.claimUntil>0&&item.claimUntil<=nowMs){
+     item.status='pending';
+     item.claimOwner=null;
+     item.claimUntil=0;
+     if(q.inFlightId===item.id)q.inFlightId=null;
+     q.paused=true;
+     q.pauseReason='error';
+     q.pauseDetail='Envio anterior expirou sem confirmação. Revise antes de retomar.';
+     changed=true;
+    }
+   }
+  }
+  return changed;
+ }
+
  function loadFromStorage(isInitialLoad=false){
-  if(!storage)return;
+  if(!storage){
+   expireStaleLeases();
+   return;
+  }
   let raw=null;
   try{
    raw=storage.getItem(STORAGE_KEY);
   }catch{
+   expireStaleLeases();
    return;
   }
-  if(!isInitialLoad&&raw===lastSerialized)return;
+  if(!isInitialLoad&&raw===lastSerialized){
+   expireStaleLeases();
+   return;
+  }
   lastSerialized=raw;
   queues.clear();
   if(!raw)return;
@@ -139,10 +203,40 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
   lastSerialized=serialized||null;
  }
 
+ function cloneQueues(){
+  const copy=new Map();
+  for(const [k,q]of queues.entries()){
+   copy.set(k,{
+    ...q,
+    items:q.items.map(i=>({...i,attachments:i.attachments.map(a=>({...a}))})),
+    handledTerminalJobIds:[...q.handledTerminalJobIds]
+   });
+  }
+  return copy;
+ }
+
+ function restoreQueues(backup){
+  queues.clear();
+  for(const [k,v]of backup.entries())queues.set(k,v);
+ }
+
+ function runMutation(fn){
+  loadFromStorage(false);
+  const backup=cloneQueues();
+  const result=fn();
+  try{
+   persist();
+  }catch(error){
+   restoreQueues(backup);
+   throw error;
+  }
+  return result;
+ }
+
  function ensure(conversationId){
   let q=queues.get(conversationId);
   if(!q){
-   q=emptyQueue();
+   q=emptyQueue(now());
    queues.set(conversationId,q);
   }
   return q;
@@ -158,13 +252,16 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
  function snapshot(conversationId){
   loadFromStorage(false);
   const q=queues.get(conversationId);
-  if(!q)return emptyQueue();
+  if(!q)return emptyQueue(now());
   return {
    items:q.items.map(item=>({...item,attachments:item.attachments.map(a=>({...a}))})),
+   createdAt:q.createdAt,
    paused:q.paused,
    pauseReason:q.pauseReason,
    pauseDetail:q.pauseDetail,
    inFlightId:q.inFlightId,
+   editingItemId:q.editingItemId,
+   lastDispatchedJobId:q.lastDispatchedJobId,
    handledTerminalJobIds:[...q.handledTerminalJobIds]
   };
  }
@@ -175,151 +272,157 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
  }
 
  function enqueue(conversationId,{text='',attachments=[]}={}){
-  loadFromStorage(false);
   if(!conversationId)return null;
   const trimmed=String(text||'').trim();
   const normalized=normalizeAttachments(attachments);
   if(!trimmed&&!normalized.length)return null;
-  const hadQueue=queues.has(conversationId);
-  const q=ensure(conversationId);
-  const item={
-   id:idGenerator(),
-   text:trimmed,
-   attachments:normalized,
-   createdAt:now(),
-   updatedAt:null,
-   status:'pending',
-   claimOwner:null,
-   claimUntil:0,
-   lastError:null
-  };
-  q.items.push(item);
-  try{
-   persist();
-  }catch(error){
-   q.items.pop();
-   if(!hadQueue&&!q.items.length)queues.delete(conversationId);
-   throw error;
-  }
-  return {...item,attachments:item.attachments.map(a=>({...a}))};
+  return runMutation(()=>{
+   const q=ensure(conversationId);
+   const item={
+    id:idGenerator(),
+    text:trimmed,
+    attachments:normalized,
+    createdAt:now(),
+    updatedAt:null,
+    status:'pending',
+    claimOwner:null,
+    claimUntil:0,
+    lastError:null
+   };
+   q.items.push(item);
+   return {...item,attachments:item.attachments.map(a=>({...a}))};
+  });
  }
 
  function edit(conversationId,itemId,{text,attachments}={}){
-  loadFromStorage(false);
-  const q=queues.get(conversationId);
-  if(!q)return false;
-  const item=q.items.find(x=>x.id===itemId);
-  if(!item||item.status==='sending')return false;
-  const nextText=text===undefined?item.text:String(text||'').trim();
-  const nextAttachments=attachments===undefined?item.attachments:normalizeAttachments(attachments);
-  if(!nextText&&!nextAttachments.length)return false;
-  const prev={text:item.text,attachments:item.attachments,updatedAt:item.updatedAt,lastError:item.lastError};
-  item.text=nextText;
-  item.attachments=nextAttachments;
-  item.updatedAt=now();
-  item.lastError=null;
-  try{
-   persist();
-  }catch(error){
-   Object.assign(item,prev);
-   throw error;
-  }
-  return true;
+  return runMutation(()=>{
+   const q=queues.get(conversationId);
+   if(!q)return false;
+   const item=q.items.find(x=>x.id===itemId);
+   if(!item||item.status==='sending')return false;
+   const nextText=text===undefined?item.text:String(text||'').trim();
+   const nextAttachments=attachments===undefined?item.attachments:normalizeAttachments(attachments);
+   if(!nextText&&!nextAttachments.length)return false;
+   item.text=nextText;
+   item.attachments=nextAttachments;
+   item.updatedAt=now();
+   item.lastError=null;
+   if(q.editingItemId===itemId){
+    q.editingItemId=null;
+    q.editingOwner=null;
+    q.editingUntil=0;
+   }
+   return true;
+  });
+ }
+
+ function setEditing(conversationId,itemId){
+  return runMutation(()=>{
+   const q=queues.get(conversationId);
+   if(!q)return false;
+   if(!itemId){
+    q.editingItemId=null;
+    q.editingOwner=null;
+    q.editingUntil=0;
+    return true;
+   }
+   const item=q.items.find(x=>x.id===itemId);
+   if(!item||item.status==='sending')return false;
+   q.editingItemId=itemId;
+   q.editingOwner=tabId;
+   q.editingUntil=now()+EDIT_TTL_MS;
+   return true;
+  });
  }
 
  function move(conversationId,itemId,direction){
-  loadFromStorage(false);
-  const q=queues.get(conversationId);
-  if(!q)return false;
-  const index=q.items.findIndex(x=>x.id===itemId);
-  if(index<0)return false;
-  const item=q.items[index];
-  if(item.status==='sending')return false;
-  const delta=direction==='up'||direction===-1?-1:direction==='down'||direction===1?1:0;
-  if(!delta)return false;
-  const target=index+delta;
-  if(target<0||target>=q.items.length)return false;
-  if(q.items[target].status==='sending')return false;
-  q.items.splice(index,1);
-  q.items.splice(target,0,item);
-  try{
-   persist();
-  }catch(error){
-   q.items.splice(target,1);
-   q.items.splice(index,0,item);
-   throw error;
-  }
-  return true;
+  return runMutation(()=>{
+   const q=queues.get(conversationId);
+   if(!q)return false;
+   const index=q.items.findIndex(x=>x.id===itemId);
+   if(index<0)return false;
+   const item=q.items[index];
+   if(item.status==='sending')return false;
+   const delta=direction==='up'||direction===-1?-1:direction==='down'||direction===1?1:0;
+   if(!delta)return false;
+   const target=index+delta;
+   if(target<0||target>=q.items.length)return false;
+   if(q.items[target].status==='sending')return false;
+   q.items.splice(index,1);
+   q.items.splice(target,0,item);
+   return true;
+  });
  }
 
  function remove(conversationId,itemId){
-  loadFromStorage(false);
-  const q=queues.get(conversationId);
-  if(!q)return false;
-  const index=q.items.findIndex(x=>x.id===itemId);
-  if(index<0)return false;
-  if(q.items[index].status==='sending')return false;
-  const removed=q.items[index];
-  const prevMeta={paused:q.paused,pauseReason:q.pauseReason,pauseDetail:q.pauseDetail,handledTerminalJobIds:[...q.handledTerminalJobIds]};
-  q.items.splice(index,1);
-  if(!q.items.length){
-   q.paused=false;
-   q.pauseReason=null;
-   q.pauseDetail=null;
-   q.handledTerminalJobIds=[];
-  }
-  cleanupIfEmpty(conversationId);
-  try{
-   persist();
-  }catch(error){
-   queues.set(conversationId,q);
-   q.items.splice(index,0,removed);
-   Object.assign(q,prevMeta);
-   throw error;
-  }
-  return true;
+  return runMutation(()=>{
+   const q=queues.get(conversationId);
+   if(!q)return false;
+   const index=q.items.findIndex(x=>x.id===itemId);
+   if(index<0)return false;
+   if(q.items[index].status==='sending')return false;
+   q.items.splice(index,1);
+   if(q.editingItemId===itemId){
+    q.editingItemId=null;
+    q.editingOwner=null;
+    q.editingUntil=0;
+   }
+   if(!q.items.length){
+    q.paused=false;
+    q.pauseReason=null;
+    q.pauseDetail=null;
+    q.handledTerminalJobIds=[];
+    q.handledThroughAt=0;
+   }
+   cleanupIfEmpty(conversationId);
+   return true;
+  });
  }
 
  function pause(conversationId,reason='manual',detail=null){
-  loadFromStorage(false);
-  const q=queues.get(conversationId);
-  if(!q||!q.items.length)return false;
-  q.paused=true;
-  q.pauseReason=reason;
-  q.pauseDetail=detail||null;
-  try{persist();}catch{}
-  return true;
+  return runMutation(()=>{
+   const q=queues.get(conversationId);
+   if(!q||!q.items.length)return false;
+   q.paused=true;
+   q.pauseReason=reason;
+   q.pauseDetail=detail||null;
+   return true;
+  });
  }
 
  function resume(conversationId){
-  loadFromStorage(false);
-  const q=queues.get(conversationId);
-  if(!q)return false;
-  q.paused=false;
-  q.pauseReason=null;
-  q.pauseDetail=null;
-  for(const item of q.items){
-   if(item.status==='pending')item.lastError=null;
-  }
-  try{persist();}catch{}
-  return true;
- }
-
- function clear(conversationId){
-  loadFromStorage(false);
-  const q=queues.get(conversationId);
-  if(!q)return 0;
-  const before=q.items.length;
-  q.items=q.items.filter(x=>x.status==='sending');
-  if(!q.items.length){
+  return runMutation(()=>{
+   const q=queues.get(conversationId);
+   if(!q)return false;
    q.paused=false;
    q.pauseReason=null;
    q.pauseDetail=null;
-   q.handledTerminalJobIds=[];
-  }
-  cleanupIfEmpty(conversationId);
-  try{persist();}catch{}
-  return before-(queues.get(conversationId)?.items.length||0);
+   for(const item of q.items){
+    if(item.status==='pending')item.lastError=null;
+   }
+   return true;
+  });
+ }
+
+ function clear(conversationId){
+  return runMutation(()=>{
+   const q=queues.get(conversationId);
+   if(!q)return 0;
+   const before=q.items.length;
+   q.items=q.items.filter(x=>x.status==='sending');
+   if(!q.items.length){
+    q.paused=false;
+    q.pauseReason=null;
+    q.pauseDetail=null;
+    q.editingItemId=null;
+    q.editingOwner=null;
+    q.editingUntil=0;
+    q.handledTerminalJobIds=[];
+    q.handledThroughAt=0;
+   }
+   cleanupIfEmpty(conversationId);
+   return before-(queues.get(conversationId)?.items.length||0);
+  });
  }
 
  function reconcileWithJobs(conversationId,jobs=[]){
@@ -329,19 +432,32 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
   if(!Array.isArray(jobs))return {pausedNow:false,reason:null};
   const own=jobs.filter(j=>conversationOf(j)===conversationId);
   if(!own.length)return {pausedNow:false,reason:null};
+
+  if(q.lastDispatchedJobId){
+   const dispatchedJob=own.find(j=>j.id===q.lastDispatchedJobId);
+   if(dispatchedJob&&!ACTIVE_JOB_STATUSES.has(dispatchedJob.status)){
+    q.lastDispatchedJobId=null;
+    q.lastDispatchedAt=0;
+    try{persist();}catch{}
+   }
+  }
+
   const handled=new Set(q.handledTerminalJobIds);
   const unhandledFailures=[];
   for(const job of own){
    if(!job?.id||handled.has(job.id))continue;
-   if(job.status==='failed'||job.status==='interrupted'){
-    unhandledFailures.push(job);
-   }
+   if(job.status!=='failed'&&job.status!=='interrupted')continue;
+   const ts=jobTimestamp(job);
+   // Ignore historical failures from before this queue was created or already superseded by handledThroughAt
+   if(ts>0&&(ts<q.createdAt||ts<=q.handledThroughAt))continue;
+   unhandledFailures.push(job);
   }
   if(!unhandledFailures.length)return {pausedNow:false,reason:null};
   for(const job of unhandledFailures){
    q.handledTerminalJobIds.push(job.id);
+   const ts=jobTimestamp(job);
+   if(ts>q.handledThroughAt)q.handledThroughAt=ts;
   }
-  q.handledTerminalJobIds=q.handledTerminalJobIds.slice(-MAX_HANDLED_JOBS);
   const errorJob=unhandledFailures.findLast(j=>j.status==='failed'||(j.status==='interrupted'&&j.error&&!j.cancelRequested));
   const reason=errorJob?'error':'cancelled';
   const detail=errorJob?.error||unhandledFailures.at(-1)?.error||null;
@@ -357,8 +473,14 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
   if(!connected||!ready)return false;
   const q=queues.get(conversationId);
   if(!q||q.paused||q.inFlightId||!q.items.length)return false;
-  if(editingItemId&&q.items.some(item=>item.id===editingItemId))return false;
+  const activeEditId=editingItemId||(q.editingUntil>now()?q.editingItemId:null);
+  if(activeEditId&&q.items.some(item=>item.id===activeEditId))return false;
   if(isConversationBusy(jobs,conversationId))return false;
+  // Wait for recently dispatched job from another tab to appear and settle in jobs snapshot
+  if(q.lastDispatchedJobId){
+   const seen=Array.isArray(jobs)&&jobs.some(j=>j.id===q.lastDispatchedJobId);
+   if(!seen&&now()-q.lastDispatchedAt<DISPATCH_SETTLE_MS)return false;
+  }
   return q.items[0].status==='pending';
  }
 
@@ -382,11 +504,17 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
     const currentIndex=latestQ.items.findIndex(x=>x.id===item.id);
     if(currentIndex>=0)latestQ.items.splice(currentIndex,1);
     if(latestQ.inFlightId===item.id)latestQ.inFlightId=null;
-    if(!latestQ.items.length){
+    if(latestQ.items.length&&result?.jobId){
+     latestQ.lastDispatchedJobId=result.jobId;
+     latestQ.lastDispatchedAt=now();
+    }else if(!latestQ.items.length){
      latestQ.paused=false;
      latestQ.pauseReason=null;
      latestQ.pauseDetail=null;
+     latestQ.lastDispatchedJobId=null;
+     latestQ.lastDispatchedAt=0;
      latestQ.handledTerminalJobIds=[];
+     latestQ.handledThroughAt=0;
     }
     cleanupIfEmpty(conversationId);
    }
@@ -419,6 +547,7 @@ export function createMessageQueue({storage=null,idGenerator=()=>crypto.randomUU
   conversationIds,
   enqueue,
   edit,
+  setEditing,
   move,
   remove,
   pause,
