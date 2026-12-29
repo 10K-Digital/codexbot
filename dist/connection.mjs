@@ -7,13 +7,34 @@ export function connectionState(previous,{ok,status=0,now=Date.now()}) {
 export function attention(state,id,seen={},includeThreads=false) {
  const conversation=item=>item.conversationId||item.agentId;
  const belongs=item=>conversation(item)===id||(includeThreads&&item.agentId===id&&conversation(item)?.startsWith('thread:'));
- const messages=state.messages.filter(m=>belongs(m)&&['assistant','agent'].includes(m.role)&&!m.streaming&&!m.superseded);
- const pendingCards=messages.filter(m=>m.card?.actions?.length&&!m.card.response);
- const unread=messages.filter(m=>!pendingCards.includes(m)&&Math.max(Date.parse(m.createdAt)||0,Date.parse(state.jobs.find(j=>j.id===m.jobId)?.finishedAt)||0)>(Date.parse(seen[conversation(m)])||0)).length;
- const approvals=state.approvals.filter(r=>{const job=state.jobs.find(j=>j.id===r.jobId)||state.jobs.find(j=>j.agentId===r.agentId&&j.status==='waiting');return belongs({...r,conversationId:job?.conversationId||r.conversationId});});
- const waiting=state.jobs.filter(j=>belongs(j)&&j.status==='waiting'&&!j.resumeQueued&&!approvals.some(r=>r.jobId===j.id||!r.jobId&&r.agentId===j.agentId)&&!pendingCards.some(m=>m.jobId===j.id));
- const tasks=pendingCards.length+waiting.length;
- return {unread,approvals:approvals.length,tasks,total:unread+approvals.length+tasks};
+ const jobsById=new Map(),waitingByAgent=new Map();
+ for(const j of state.jobs){jobsById.set(j.id,j);if(j.status==='waiting'&&!waitingByAgent.has(j.agentId))waitingByAgent.set(j.agentId,j);}
+ const seenTime=new Map();
+ const seenAt=conv=>{if(seenTime.has(conv))return seenTime.get(conv);const ts=Date.parse(seen[conv])||0;seenTime.set(conv,ts);return ts;};
+ const pendingCardJobIds=new Set();
+ let pendingCards=0,unread=0;
+ for(const m of state.messages){
+  if(m.streaming||m.superseded||(m.role!=='assistant'&&m.role!=='agent')||!belongs(m))continue;
+  if(m.card?.actions?.length&&!m.card.response){pendingCards++;if(m.jobId)pendingCardJobIds.add(m.jobId);continue;}
+  const job=m.jobId?jobsById.get(m.jobId):null;
+  const created=Date.parse(m.createdAt)||0;
+  const finished=job?.finishedAt?Date.parse(job.finishedAt)||0:0;
+  if(Math.max(created,finished)>seenAt(conversation(m)))unread++;
+ }
+ const approvalJobIds=new Set(),approvalAgentsWithoutJob=new Set();
+ let approvals=0;
+ for(const r of state.approvals){
+  const job=(r.jobId?jobsById.get(r.jobId):null)||waitingByAgent.get(r.agentId);
+  if(!belongs({...r,conversationId:job?.conversationId||r.conversationId}))continue;
+  approvals++;
+  if(r.jobId)approvalJobIds.add(r.jobId);else approvalAgentsWithoutJob.add(r.agentId);
+ }
+ let waiting=0;
+ for(const j of state.jobs){
+  if(j.status==='waiting'&&!j.resumeQueued&&belongs(j)&&!approvalJobIds.has(j.id)&&!approvalAgentsWithoutJob.has(j.agentId)&&!pendingCardJobIds.has(j.id))waiting++;
+ }
+ const tasks=pendingCards+waiting;
+ return {unread,approvals,tasks,total:unread+approvals+tasks};
 }
 export function createAgentPresence(){
  let previous=null,jobs=[];const celebrations=new Map();
