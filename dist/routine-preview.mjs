@@ -1,4 +1,4 @@
-import {describeRoutine,onceDate,routineSchedule,scheduleToCron} from './schedule.mjs';
+import {describeRoutine,readNumberInput,routineSchedule,validateRoutinePrompt,validateRoutineSchedule} from './schedule.mjs';
 import {detectedTimezone,localToInstant,validTimezone} from './timezone.mjs';
 
 export const DEFAULT_PREVIEW_TIMEZONE='America/Sao_Paulo';
@@ -54,8 +54,7 @@ function localDiagnosticFallback(candidate,timezone,t){
  }
  if(candidate?.schedule){
   try{
-   if(candidate.schedule.kind==='once')onceDate(candidate.schedule.at,{future:false});
-   else scheduleToCron(candidate.schedule);
+   validateRoutineSchedule(candidate.schedule,{futureOnce:false});
   }catch(e){
    errors.push({
     code:candidate.schedule.kind==='once'?'INVALID_ONCE_DATE':'INVALID_SCHEDULE',
@@ -66,11 +65,13 @@ function localDiagnosticFallback(candidate,timezone,t){
    });
   }
  }
- if(!candidate?.prompt||!String(candidate.prompt).trim()){
+ try{
+  validateRoutinePrompt(candidate?.prompt);
+ }catch(e){
   warnings.push({
    code:'EMPTY_PROMPT',
    title:t('Instruções vazias'),
-   explanation:t('A rotina está sem instruções para o agente.'),
+   explanation:t(e.message),
    suggestion:t('Descreva o que o agente deve fazer.')
   });
  }
@@ -119,7 +120,7 @@ function renderValidationCards(container,validation,{el,t}){
  container.append(list);
 }
 
-function renderUpcomingRuns(container,runs,displayTimezone,{el,t,limit=12}){
+function renderUpcomingRuns(container,runs,displayTimezone,{el,t,limit=12,totalCount=null}){
  const sec=el('div',{class:'preview-section'});
  sec.append(el('h4',{},t('Próximas execuções ({zone})',{zone:displayTimezone})));
  if(!runs||!runs.length){
@@ -140,8 +141,9 @@ function renderUpcomingRuns(container,runs,displayTimezone,{el,t,limit=12}){
   );
   ul.append(li);
  }
- if(runs.length>limit){
-  sec.append(ul,el('p',{class:'muted'},t('+{count} execuções adicionais na janela.',{count:runs.length-limit})));
+ const effectiveTotal=Number.isFinite(totalCount)&&totalCount>runs.length?totalCount:runs.length;
+ if(effectiveTotal>limit){
+  sec.append(ul,el('p',{class:'muted'},t('+{count} execuções adicionais na janela.',{count:effectiveTotal-limit})));
  }else{
   sec.append(ul);
  }
@@ -300,7 +302,9 @@ export function createRoutinePreviewPanel({
  const outageActions=el('div',{class:'actions'});
  const outageOutput=el('div',{class:'preview-outage-output'});
 
+ let outageSeq=0;
  async function runOutage(durationHours){
+  const token=++outageSeq;
   outageOutput.replaceChildren(el('p',{class:'muted'},t('Simulando indisponibilidade...')));
   try{
    const result=await client.previewOutage({
@@ -308,8 +312,10 @@ export function createRoutinePreviewPanel({
     timezone:displayTz,
     agentId:scopeSelect.value==='agent'?agentId:null
    });
+   if(token!==outageSeq)return;
    renderOutageResult(outageOutput,result,{el,t});
   }catch(e){
+   if(token!==outageSeq)return;
    outageOutput.replaceChildren(el('p',{class:'form-error',role:'alert'},t('Prévia de indisponibilidade indisponível: {msg}',{msg:e.message})));
   }
  }
@@ -332,14 +338,18 @@ export function createRoutinePreviewPanel({
     body.append(el('p',{class:'muted'},t('Prévia truncada pelo limite máximo de eventos; conflitos posteriores podem não aparecer.')));
    }
    renderValidationCards(body,report.validation,{el,t});
-   renderUpcomingRuns(body,report.upcomingRuns,report.displayTimezone||displayTz,{el,t});
+   renderUpcomingRuns(body,report.upcomingRuns,report.displayTimezone||displayTz,{el,t,totalCount:report.summary?.totalRuns});
    renderOverlaps(body,report.overlaps,{el,t});
   }catch(e){
    body.replaceChildren(el('p',{class:'form-error',role:'alert'},t('Não foi possível calcular a prévia completa: {msg}',{msg:e.message})));
   }
  }
 
- scopeSelect.onchange=()=>refresh();
+ scopeSelect.onchange=()=>{
+  outageSeq++;
+  outageOutput.replaceChildren();
+  refresh();
+ };
  hoursSelect.onchange=()=>refresh();
  root.append(body,outageBox);
  const ready=refresh();
@@ -375,13 +385,13 @@ export function readDraftFromEditor(editorEl,baseRoutine,timezone,{scheduleChang
    const numbers=[...editorEl.querySelectorAll('input[type="number"]')];
    const fieldsets=[...editorEl.querySelectorAll('fieldset')];
    const minuteInput=numbers[numbers.length-1];
-   const minute=minuteInput?minuteInput.valueAsNumber:0;
+   const minute=minuteInput?readNumberInput(minuteInput):0;
    if(kind==='monthly'){
     const dayInput=numbers[0];
     const hourChecks=fieldsets[0]?[...fieldsets[0].querySelectorAll('input[type="checkbox"]')]:[];
     candidate.schedule={
      kind:'monthly',
-     day:dayInput?dayInput.valueAsNumber:1,
+     day:dayInput?readNumberInput(dayInput):1,
      hours:hourChecks.flatMap((x,i)=>x.checked?[i]:[]),
      minute
     };
@@ -390,9 +400,9 @@ export function readDraftFromEditor(editorEl,baseRoutine,timezone,{scheduleChang
     candidate.schedule={
      kind:'interval',
      days:dayChecks.flatMap((x,i)=>x.checked?[i]:[]),
-     every:numbers[0]?numbers[0].valueAsNumber:2,
-     start:numbers[1]?numbers[1].valueAsNumber:8,
-     end:numbers[2]?numbers[2].valueAsNumber:20,
+     every:numbers[0]?readNumberInput(numbers[0]):2,
+     start:numbers[1]?readNumberInput(numbers[1]):8,
+     end:numbers[2]?readNumberInput(numbers[2]):20,
      minute
     };
    }else{
@@ -472,12 +482,22 @@ export function attachRoutineEditorPreview(editorEl,{
   renderValidationCards(output,report.validation,{el,t});
   if(!report.offlineFallback){
    renderDiff(output,report.diff,{el,t});
-   renderUpcomingRuns(output,report.upcomingRuns,report.displayTimezone||displayTz,{el,t,limit:6});
-   const candidateBursts=(report.overlaps?.burstWindows||[]).filter(b=>(b.routines||[]).some(r=>r.routineId===report.routineId));
+   renderUpcomingRuns(output,report.upcomingRuns,report.displayTimezone||displayTz,{
+    el,
+    t,
+    limit:6,
+    totalCount:report.totalUpcomingRuns??report.diff?.afterCount
+   });
+   const candidateBursts=Array.isArray(report.candidateBurstWindows)
+    ?report.candidateBurstWindows
+    :(report.overlaps?.burstWindows||[]).filter(b=>(b.routines||[]).some(r=>r.routineId===report.routineId));
+   const candidateBurstCount=Number.isFinite(report.candidateBurstWindowCount)
+    ?report.candidateBurstWindowCount
+    :candidateBursts.length;
    renderOverlaps(output,{
-    hasConflicts:(report.candidateConflicts||[]).length>0||candidateBursts.length>0,
+    hasConflicts:(report.candidateConflicts||[]).length>0||candidateBurstCount>0,
     exactCollisionCount:(report.candidateConflicts||[]).length,
-    burstWindowCount:candidateBursts.length,
+    burstWindowCount:candidateBurstCount,
     concurrencyPeak:report.overlaps?.concurrencyPeak||{count:0},
     exactCollisions:report.candidateConflicts||[],
     burstWindows:candidateBursts

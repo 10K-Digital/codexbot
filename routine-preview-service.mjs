@@ -204,6 +204,33 @@ function resolveDisplayTimezone(timezone,fallback=DEFAULT_PREVIEW_TIMEZONE){
  return validTimezone(timezone);
 }
 
+function mapBurstWindows(rawWindows,routinesById,displayTimezone,estMinutes){
+ return (rawWindows||[]).map(b=>{
+  const startIso=b.utc||b.start;
+  const startMs=Date.parse(startIso);
+  const endIso=Number.isFinite(startMs)?new Date(startMs+estMinutes*MINUTE_MS).toISOString():startIso;
+  const routineList=(b.routineIds||[]).map(id=>{
+   const r=routinesById.get(id);
+   return {
+    routineId:id,
+    routineName:r?.name||id,
+    agentId:r?.agentId||null
+   };
+  });
+  return {
+   type:'burst_window',
+   start:startIso,
+   end:endIso,
+   formattedStart:formatInTimezone(startIso,displayTimezone),
+   formattedEnd:formatInTimezone(endIso,displayTimezone),
+   displayTimezone,
+   count:b.concurrent??b.count??routineList.length,
+   windowMinutes:estMinutes,
+   routines:routineList
+  };
+ });
+}
+
 function buildOverlapView(analysis,routinesById,displayTimezone){
  const agentCollisionSlots=new Set((analysis?.agentCollisions||[]).map(c=>c.utc));
  const exactCollisions=(analysis?.collisions||[]).map(c=>{
@@ -228,30 +255,7 @@ function buildOverlapView(analysis,routinesById,displayTimezone){
  });
 
  const estMinutes=analysis?.concurrency?.estimatedDurationMinutes||5;
- const burstWindows=(analysis?.concurrency?.overLimitWindows||[]).map(b=>{
-  const startIso=b.utc||b.start;
-  const startMs=Date.parse(startIso);
-  const endIso=Number.isFinite(startMs)?new Date(startMs+estMinutes*MINUTE_MS).toISOString():startIso;
-  const routineList=(b.routineIds||[]).map(id=>{
-   const r=routinesById.get(id);
-   return {
-    routineId:id,
-    routineName:r?.name||id,
-    agentId:r?.agentId||null
-   };
-  });
-  return {
-   type:'burst_window',
-   start:startIso,
-   end:endIso,
-   formattedStart:formatInTimezone(startIso,displayTimezone),
-   formattedEnd:formatInTimezone(endIso,displayTimezone),
-   displayTimezone,
-   count:b.concurrent??b.count??routineList.length,
-   windowMinutes:estMinutes,
-   routines:routineList
-  };
- });
+ const burstWindows=mapBurstWindows(analysis?.concurrency?.overLimitWindows,routinesById,displayTimezone,estMinutes);
 
  const burstWindowCount=analysis?.concurrency?.overLimitCount??burstWindows.length;
  return {
@@ -483,7 +487,7 @@ export function createRoutinePreviewService({
   };
 
   const beforeReport=simulateSchedule(parsed,simOptions);
-  const afterReport=simulateSchedule({...parsed,routines:afterRoutines},simOptions);
+  const afterReport=simulateSchedule({...parsed,routines:afterRoutines},{...simOptions,focusRoutineId:candidate.id});
   const truncated=Boolean(beforeReport.truncated||afterReport.truncated);
 
   const candidateValidationRaw=validateRoutines({routines:[candidate]},{
@@ -493,8 +497,9 @@ export function createRoutinePreviewService({
   const candidateValidation=explainValidation(candidateValidationRaw);
 
   const diff=diffRoutineEvents(beforeReport.events,afterReport.events,candidate.id,displayTz);
+  const afterRoutinesById=indexRoutines(afterRoutines);
   const beforeOverlaps=buildOverlapView(beforeReport.analysis,indexRoutines(parsed.routines),displayTz);
-  const afterOverlaps=buildOverlapView(afterReport.analysis,indexRoutines(afterRoutines),displayTz);
+  const afterOverlaps=buildOverlapView(afterReport.analysis,afterRoutinesById,displayTz);
 
   const beforeKeys=new Set(beforeOverlaps.exactCollisions.map(collisionKey));
   const afterKeys=new Set(afterOverlaps.exactCollisions.map(collisionKey));
@@ -502,6 +507,14 @@ export function createRoutinePreviewService({
   const newConflicts=afterOverlaps.exactCollisions.filter(c=>!beforeKeys.has(collisionKey(c)));
   const resolvedConflicts=beforeOverlaps.exactCollisions.filter(c=>!afterKeys.has(collisionKey(c)));
   const candidateConflicts=afterOverlaps.exactCollisions.filter(c=>c.routines.some(r=>r.routineId===candidate.id));
+  const candidateBurstWindows=mapBurstWindows(
+   afterReport.analysis?.concurrency?.focusOverLimitWindows,
+   afterRoutinesById,
+   displayTz,
+   afterReport.analysis?.concurrency?.estimatedDurationMinutes||estDuration
+  );
+  const candidateBurstWindowCount=afterReport.analysis?.concurrency?.focusOverLimitCount??candidateBurstWindows.length;
+  const candidateEvents=afterReport.events.filter(e=>e.routineId===candidate.id);
 
   return {
    readOnly:true,
@@ -518,11 +531,14 @@ export function createRoutinePreviewService({
     newConflicts,
     resolvedConflicts
    },
+   totalUpcomingRuns:candidateEvents.length,
    upcomingRuns:enrichEvents(
-    afterReport.events.filter(e=>e.routineId===candidate.id).slice(0,safeMaxEvents),
+    candidateEvents.slice(0,safeMaxEvents),
     displayTz
    ),
    candidateConflicts,
+   candidateBurstWindows,
+   candidateBurstWindowCount,
    overlaps:afterOverlaps
   };
  }
@@ -564,6 +580,7 @@ export function createRoutinePreviewService({
   return {
    readOnly:true,
    displayTimezone:displayTz,
+   truncated:Boolean(result.truncated),
    outage:{
     start:result.outageStart,
     end:result.outageEnd,
@@ -577,7 +594,8 @@ export function createRoutinePreviewService({
     recoveryDispatchCount:(result.catchUpOnce||[]).length+(result.immediateAtRecovery||[]).length,
     catchUpOnceCount:(result.catchUpOnce||[]).length,
     immediateAtRecoveryCount:(result.immediateAtRecovery||[]).length,
-    skippedBusyCount:(result.deferredBusy||[]).length
+    skippedBusyCount:(result.deferredBusy||[]).length,
+    truncated:Boolean(result.truncated)
    },
    missedRecurring:(result.missedRecurring||[]).map(item=>({
     ...item,

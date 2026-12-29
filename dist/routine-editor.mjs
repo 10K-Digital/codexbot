@@ -1,6 +1,5 @@
 import {detectedTimezone,localDateInput,localToInstant} from './timezone.mjs';
-import {scheduleToCron,describeSchedule,routineSchedule,describeRoutine,onceDate} from './schedule.mjs';
-const readNumber=input=>Number.isFinite(input.valueAsNumber)?input.valueAsNumber:(input.value===''||input.value==null?NaN:Number(input.value));
+import {scheduleToCron,describeSchedule,routineSchedule,describeRoutine,readNumberInput,validateRoutinePrompt,validateRoutineSchedule} from './schedule.mjs';
 const safeOnceInput=(at,timezone)=>{
  const parsed=at?Date.parse(at):NaN;
  return localDateInput(Number.isFinite(parsed)?parsed:Date.now()+3600000,timezone);
@@ -35,7 +34,7 @@ export function routineEditor(r,{el,button,t,save,timezone=detectedTimezone()}){
    for(let i=0;i<24;i++){const check=el('input',{type:'checkbox'});check.checked=(initial.hours||[9]).includes(i);const label=el('label',{class:'schedule-check'},String(i).padStart(2,'0')+'h');label.prepend(check);group.append(label);hours.push(check);}fields.append(group);
   }
   number('minute','Minuto de cada hora selecionada',initial.minute??0,0,59);
-  read=()=>({kind,minute:readNumber(controls.minute),...(kind==='monthly'?{day:readNumber(controls.day)}:{days:days.flatMap((x,i)=>x.checked?[i]:[])}),...(kind==='interval'?{start:readNumber(controls.start),end:readNumber(controls.end),every:readNumber(controls.every)}:{hours:hours.flatMap((x,i)=>x.checked?[i]:[])})});
+  read=()=>({kind,minute:readNumberInput(controls.minute),...(kind==='monthly'?{day:readNumberInput(controls.day)}:{days:days.flatMap((x,i)=>x.checked?[i]:[])}),...(kind==='interval'?{start:readNumberInput(controls.start),end:readNumberInput(controls.end),every:readNumberInput(controls.every)}:{hours:hours.flatMap((x,i)=>x.checked?[i]:[])})});
   fields.oninput=markChanged;fields.onchange=markChanged;update();
  }
  frequency.onchange=()=>{changed=true;render();};render();
@@ -46,15 +45,15 @@ export function routineEditor(r,{el,button,t,save,timezone=detectedTimezone()}){
   saving=true;
   try{
    error.textContent='';
-   const promptValue=String(prompt.value??'');
-   if(!promptValue.trim()){prompt.setAttribute?.('aria-invalid','true');throw Error('Informe as instruções da rotina.');}
+   let promptValue;
+   try{promptValue=validateRoutinePrompt(prompt.value);}
+   catch(e){prompt.setAttribute?.('aria-invalid','true');throw e;}
    prompt.removeAttribute?.('aria-invalid');
    const body={id:r.id,prompt:promptValue};
    if(changed){
     body.timezone=timezone;
     body.schedule=read();
-    if(body.schedule.kind==='once')onceDate(body.schedule.at,{future:true});
-    else scheduleToCron(body.schedule);
+    validateRoutineSchedule(body.schedule,{futureOnce:true});
    }
    submit.disabled=true;
    submit.setAttribute?.('aria-busy','true');

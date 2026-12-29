@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {fieldMatches,validCron} from './lib.mjs';
-import {describeRoutine,onceDate,routineSchedule,scheduleToCron} from './dist/schedule.mjs';
+import {describeRoutine,routineSchedule,validateRoutineSchedule} from './dist/schedule.mjs';
 import {detectedTimezone,legacyTimezone,validTimezone} from './dist/timezone.mjs';
 
 const MINUTE_MS=60_000;
@@ -180,7 +180,7 @@ export function validateRoutines(input,{defaultTimezone,timezoneOverride,now=Dat
   if(isOnce){
    let normalizedAt;
    try{
-    normalizedAt=onceDate(r.schedule.at,{future:false,now});
+    normalizedAt=validateRoutineSchedule(r.schedule,{futureOnce:false,now}).at;
    }catch(e){
     errors.push({index,routineId:id,code:'INVALID_ONCE_DATE',message:e.message});
     continue;
@@ -211,7 +211,7 @@ export function validateRoutines(input,{defaultTimezone,timezoneOverride,now=Dat
   let cron=typeof r.cron==='string'?r.cron.trim():null;
   if(!cron&&r.schedule&&typeof r.schedule==='object'){
    try{
-    cron=scheduleToCron(r.schedule);
+    cron=validateRoutineSchedule(r.schedule,{futureOnce:false,now}).cron;
    }catch(e){
     errors.push({index,routineId:id,code:'INVALID_SCHEDULE',message:e.message});
     continue;
@@ -268,7 +268,8 @@ export function simulateSchedule(input,{
  concurrencyLimit=2,
  maxRunsPerDay=24,
  minIntervalMinutes=15,
- scheduleSlots
+ scheduleSlots,
+ focusRoutineId=null
 }={}){
  const fromMs=parseTimestamp(from,'Início da janela (from)');
  let toMs;
@@ -389,7 +390,8 @@ export function simulateSchedule(input,{
   includeDisabled,
   truncated,
   recurringStats:recurring,
-  onceEvents
+  onceEvents,
+  focusRoutineId
  });
 
  return {
@@ -422,7 +424,8 @@ export function analyzeSchedule(routines,events,{
  includeDisabled=false,
  truncated=false,
  recurringStats=[],
- onceEvents=null
+ onceEvents=null,
+ focusRoutineId=null
 }={}){
  // 1. Exact-minute collisions (overall and per agent)
  const byMinute=new Map();
@@ -585,6 +588,10 @@ export function analyzeSchedule(routines,events,{
   .filter(x=>x.dedupSkips>0)
   .map(x=>({routineId:x.routine.id,name:x.routine.name,timezone:x.routine.timezone,skippedRepeatedSlots:x.dedupSkips}));
 
+ const focusOverLimitAll=focusRoutineId
+  ?overLimitWindows.filter(w=>w.routineIds.includes(focusRoutineId))
+  :null;
+
  return {
   totalEvents:events.length,
   truncated,
@@ -599,7 +606,11 @@ export function analyzeSchedule(routines,events,{
    peakByAgent,
    skippedWhileBusy,
    overLimitCount:overLimitWindows.length,
-   overLimitWindows:overLimitWindows.slice(0,50)
+   overLimitWindows:overLimitWindows.slice(0,50),
+   ...(focusRoutineId?{
+    focusOverLimitCount:focusOverLimitAll.length,
+    focusOverLimitWindows:focusOverLimitAll.slice(0,50)
+   }:{})
   },
   neverFires,
   excessiveFrequency,
@@ -620,11 +631,15 @@ export function simulateOutageRecovery(input,{
  defaultTimezone,
  timezoneOverride,
  scheduleSlots,
- activeRoutineIds
+ activeRoutineIds,
+ maxEvents=10_000
 }={}){
  const startMs=parseTimestamp(outageStart,'Início da indisponibilidade (outageStart)');
  const endMs=parseTimestamp(outageEnd,'Fim da indisponibilidade (outageEnd)');
  if(endMs<startMs)throw Error('Fim da indisponibilidade (outageEnd) deve ser maior ou igual ao início.');
+ if(endMs-startMs>MAX_WINDOW_DAYS*DAY_MS){
+  throw Error(`Janela de indisponibilidade excede o limite máximo de ${MAX_WINDOW_DAYS} dias.`);
+ }
 
  const validation=validateRoutines(input,{defaultTimezone,timezoneOverride,now:endMs});
  const effectiveSlots={...validation.scheduleSlots,...(scheduleSlots||{})};
@@ -635,14 +650,16 @@ export function simulateOutageRecovery(input,{
  const catchUpOnce=[];
  const immediateAtRecovery=[];
  const deferredBusy=[];
+ let truncated=false;
 
  // 1. Evaluate what recurring slots were missed strictly inside [startMs, endMs)
  const endMinute=Math.floor(endMs/MINUTE_MS)*MINUTE_MS;
  if(endMinute>startMs){
   const missedSim=simulateSchedule(
    {defaultTimezone:validation.defaultTimezone,routines:validation.valid.filter(r=>r.kind==='recurring'&&r.enabled),scheduleSlots:effectiveSlots},
-   {from:startMs,to:endMinute,defaultTimezone:validation.defaultTimezone,timezoneOverride}
+   {from:startMs,to:endMinute,defaultTimezone:validation.defaultTimezone,timezoneOverride,maxEvents}
   );
+  truncated=Boolean(missedSim.truncated);
   for(const ev of missedSim.events){
    missedRecurring.push({
     routineId:ev.routineId,
@@ -703,6 +720,7 @@ export function simulateOutageRecovery(input,{
   outageStart:new Date(startMs).toISOString(),
   outageEnd:new Date(endMs).toISOString(),
   durationMinutes:Number(((endMs-startMs)/MINUTE_MS).toFixed(2)),
+  truncated,
   policy:{
    recurring:'no_backfill',
    once:'catch_up_once',
