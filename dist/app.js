@@ -15,6 +15,7 @@ import {chatJobPresentation,renderChatJobState,attention,paintAvatar,createAgent
 import {t,locale,currentLanguage,storedPreference,detectLanguage,browserLanguages,translateStatic} from './i18n.mjs';
 import {setupPWA} from './pwa.js';
 import {connectionState} from './connection.mjs';
+import {filterSkills,findDuplicateGroups,summarizeCategories,buildSkillPreview,createSkillPreviewLoader,normalizeCategory} from './skill-library.mjs';
 const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
 const passwordConnection=globalThis.CODEXBOT_CONFIG?.passwordConnection===true;
 const publicConnection=globalThis.CODEXBOT_CONFIG?.publicConnection===true;
@@ -183,10 +184,131 @@ function confirmDelete(kind,item){
  else if(skill){const agents=state.agents.filter(a=>a.skills?.includes(item.id));box.append(el('p',{},t('A skill será removida da biblioteca e de todos os agentes que a utilizam.')));if(agents.length)box.append(el('p',{},agents.map(a=>a.name).join(', ')));}
  else box.append(el('p',{},t('A rotina deixará de executar nos próximos horários. Tarefas já iniciadas ou na fila e o histórico serão mantidos.')));
  const actions=el('div',{class:'actions'}),error=el('p',{role:'alert'});let busy=false;
- actions.append(button(t('Cancelar'),()=>$('#dialog').close()),button(title,async()=>{if(busy)return;busy=true;for(const b of actions.querySelectorAll('button'))b.disabled=true;try{await api(isAgent?'agents/delete':skill?'skills/delete':'routine/delete',{id:item.id,...(isAgent?{confirmed:true}:{})});$('#dialog').close();panelKey='';await refresh();toast(isAgent?'Agente excluído.':skill?'Skill excluída.':'Rotina excluída.');}catch(e){error.textContent=t(e.message);}finally{busy=false;for(const b of actions.querySelectorAll('button'))b.disabled=false;}},'danger'));
+ actions.append(button(t('Cancelar'),()=>$('#dialog').close()),button(title,async()=>{if(busy)return;busy=true;for(const b of actions.querySelectorAll('button'))b.disabled=true;try{await api(isAgent?'agents/delete':skill?'skills/delete':'routine/delete',{id:item.id,...(isAgent?{confirmed:true}:{})});if(skill)skillPreviewLoader.invalidate(item.id);$('#dialog').close();panelKey='';await refresh();toast(isAgent?'Agente excluído.':skill?'Skill excluída.':'Rotina excluída.');}catch(e){error.textContent=t(e.message);}finally{busy=false;for(const b of actions.querySelectorAll('button'))b.disabled=false;}},'danger'));
  box.append(actions,error);openDialog(title,box);
 }
-function skillPanel(){const box=$('#skills');box.replaceChildren(el('h2',{},t('Como este agente trabalha')),el('p',{class:'intro'},t('Instruções importadas do Grok Bot, com adaptação para as ferramentas e permissões deste ambiente.')));if(!connected){box.append(el('p',{class:'empty'},t('Conecte o Mac para consultar as skills.')));return;}box.append(button(t('Criar skill'),()=>editSkill()),button(t('Pedir uma skill ao agente'),()=>{setTab('chat');$('#prompt').value=t('Crie uma skill para ');$('#prompt').focus();saveDraft();}));const ids=agent().skills||[];const own=state.skills.filter(s=>ids.includes(s.id));for(const s of own){if(s.native){const c=el('div',{class:'card native-skill'});c.append(el('h3',{},s.name),el('p',{},s.description),el('p',{class:'muted'},t('Skill nativa · instruções gerenciadas pelo sistema')));box.append(c);continue;}const c=el('div',{class:'card'});c.append(el('h3',{},s.name),el('p',{},s.description),button(t('Ler instruções'),async()=>{const s2=await api('skill?id='+encodeURIComponent(s.id));const b=el('div');b.append(el('pre',{},s2.instructions));b.append(button(t('Editar skill'),()=>editSkill(s2)));openDialog(s.name,b);}),button(t('Excluir skill'),()=>confirmDelete('skill',s),'danger'));box.append(c);}if(!own.length)box.append(el('p',{class:'empty'},t('Este agente usa suas instruções de papel e as skills gerais do Codex. Nenhuma skill privada específica foi identificada no inventário.')));const rest=state.skills.filter(s=>!ids.includes(s.id));const details=el('details');details.append(el('summary',{class:'muted'},t('Biblioteca completa · {count} skills',{count:state.skills.length})));for(const s of rest){if(s.native){const row=el('p',{class:'native-skill'},s.name);row.append(el('small',{class:'muted'},' · '+t('Skill nativa')));details.append(row);}else details.append(button(s.name,async()=>{const x=await api('skill?id='+encodeURIComponent(s.id));editSkill(x);}));}box.append(details);}
+const skillUI={query:'',category:'all',scope:'all',expanded:new Set(),expandedFull:new Set()};
+const skillPreviewLoader=createSkillPreviewLoader(id=>api('skill?id='+encodeURIComponent(id)));
+function renderSkillResults(container){
+ const ids=agent().skills||[],agentSet=new Set(ids),duplicates=findDuplicateGroups(state.skills);
+ const dupIds=new Set(duplicates.bySkillId.keys());
+ const filtered=filterSkills(state.skills,{query:skillUI.query,category:skillUI.category,scope:skillUI.scope,agentSkillIds:ids,duplicateIds:dupIds});
+ container.replaceChildren();
+ const status=el('p',{class:'muted skill-summary','aria-live':'polite'},t('Exibindo {shown} de {total} skills',{shown:filtered.length,total:state.skills.length}));
+ container.append(status);
+ if(!filtered.length){
+  const empty=el('div',{class:'empty'});
+  empty.append(el('p',{},skillUI.query||skillUI.category!=='all'||skillUI.scope!=='all'?t('Nenhuma skill encontrada para os filtros atuais.'):t('Nenhuma skill cadastrada nesta biblioteca.')));
+  if(skillUI.query||skillUI.category!=='all'||skillUI.scope!=='all'){
+   empty.append(button(t('Limpar filtros'),()=>{skillUI.query='';skillUI.category='all';skillUI.scope='all';panelKey='';skillPanel();}));
+  }
+  container.append(empty);
+  return;
+ }
+ for(const s of filtered){
+  const cat=normalizeCategory(s.category,{native:s.native===true});
+  const dup=duplicates.bySkillId.get(s.id);
+  const c=el('div',{class:'card'+(s.native?' native-skill':'')});
+  const head=el('div',{class:'skill-card-head'});
+  head.append(el('h3',{},s.name),el('span',{class:'skill-badge'},cat));
+  if(agentSet.has(s.id))head.append(el('span',{class:'skill-badge active'},t('Do agente')));
+  if(dup)head.append(el('span',{class:'skill-badge warning',title:t('Conteúdo igual a: {names}',{names:dup.peerNames.join(', ')})},t('Conteúdo duplicado')));
+  c.append(head,el('p',{},s.description));
+  if(dup)c.append(el('p',{class:'muted skill-dup-note'},t('Conteúdo idêntico a: {names}',{names:dup.peerNames.join(', ')})));
+  if(s.native){
+   c.append(el('p',{class:'muted'},t('Skill nativa · instruções gerenciadas pelo sistema')));
+   container.append(c);
+   continue;
+  }
+  const actions=el('div',{class:'actions'});
+  const expanded=skillUI.expanded.has(s.id);
+  actions.append(button(expanded?t('Ocultar prévia'):t('Prévia local'),async()=>{
+   if(skillUI.expanded.has(s.id)){skillUI.expanded.delete(s.id);renderSkillResults(container);return;}
+   skillUI.expanded.add(s.id);renderSkillResults(container);
+   await skillPreviewLoader.load(s);
+   const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);
+  }));
+  actions.append(button(t('Editar skill'),async()=>{
+   const loaded=await skillPreviewLoader.load(s,{force:true});
+   if(loaded.status==='ready'&&loaded.data)editSkill(loaded.data);
+   else toast(t(loaded.error||'Não foi possível carregar as instruções da skill.'));
+  }));
+  actions.append(button(t('Excluir skill'),()=>confirmDelete('skill',s),'danger'));
+  c.append(actions);
+  if(expanded){
+   const previewBox=el('div',{class:'skill-preview'});
+   const expectedHash=s.contentHash??null;
+   let st=skillPreviewLoader.getState(s.id);
+   if(st.status==='idle'||(st.status==='ready'&&st.hash!==expectedHash&&st.requestedHash!==expectedHash)){
+    previewBox.setAttribute('aria-busy','true');
+    previewBox.append(el('p',{class:'muted'},t('Carregando instruções...')));
+    void skillPreviewLoader.load(s).then(()=>{const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);});
+   }else if(st.status==='loading'){
+    previewBox.setAttribute('aria-busy','true');
+    previewBox.append(el('p',{class:'muted'},t('Carregando instruções...')));
+    void skillPreviewLoader.load(s).then(()=>{const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);});
+   }else if(st.status==='error'){
+    previewBox.append(el('p',{class:'skill-error',role:'alert'},t(st.error||'Não foi possível carregar as instruções da skill.')),button(t('Tentar novamente'),async()=>{
+     renderSkillResults(container);
+     await skillPreviewLoader.load(s,{force:true});
+     const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);
+    }));
+   }else if(st.status==='ready'&&st.data){
+    const preview=buildSkillPreview(st.data.instructions);
+    const full=skillUI.expandedFull.has(s.id);
+    previewBox.append(el('p',{class:'muted skill-preview-meta'},t('{lines} linhas · {chars} caracteres',{lines:preview.lineCount,chars:preview.charCount})));
+    previewBox.append(el('pre',{},full?preview.text:preview.excerpt));
+    if(preview.truncated){
+     previewBox.append(button(full?t('Recolher prévia'):t('Mostrar tudo'),()=>{
+      if(full)skillUI.expandedFull.delete(s.id);else skillUI.expandedFull.add(s.id);
+      renderSkillResults(container);
+     }));
+    }
+   }
+   c.append(previewBox);
+  }
+  container.append(c);
+ }
+}
+function skillPanel(){
+ const box=$('#skills');
+ box.replaceChildren(el('h2',{},t('Biblioteca de skills')),el('p',{class:'intro'},t('Consulte, organize por categoria, pré-visualize sob demanda e identifique instruções duplicadas.')));
+ if(!connected){box.append(el('p',{class:'empty'},t('Conecte o Mac para consultar as skills.')));return;}
+ const topActions=el('div',{class:'actions'});
+ topActions.append(button(t('Criar skill'),()=>editSkill()),button(t('Pedir uma skill ao agente'),()=>{setTab('chat');$('#prompt').value=t('Crie uma skill para ');$('#prompt').focus();saveDraft();}));
+ box.append(topActions);
+ const duplicates=findDuplicateGroups(state.skills),categories=summarizeCategories(state.skills);
+ const toolbar=el('div',{class:'skill-toolbar'});
+ const searchInput=el('input',{type:'search',class:'skill-search',value:skillUI.query,placeholder:t('Buscar skills por nome, descrição ou categoria...'),'aria-label':t('Buscar skills')});
+ toolbar.append(searchInput);
+ const scopeBar=el('div',{class:'skill-filters',role:'group','aria-label':t('Escopo das skills')});
+ const scopeItems=[['all',t('Todas ({count})',{count:state.skills.length})],['agent',t('Do agente ({count})',{count:(agent().skills||[]).length})]];
+ if(duplicates.groups.length)scopeItems.push(['duplicates',t('Duplicadas ({count})',{count:duplicates.bySkillId.size})]);
+ else if(skillUI.scope==='duplicates')skillUI.scope='all';
+ const results=el('div',{id:'skill-results'});
+ for(const [key,label] of scopeItems){
+  const chip=button(label,()=>{skillUI.scope=key;panelKey='';skillPanel();},'skill-chip'+(skillUI.scope===key?' active':''));
+  chip.setAttribute('aria-pressed',String(skillUI.scope===key));
+  scopeBar.append(chip);
+ }
+ toolbar.append(scopeBar);
+ if(categories.length>1){
+  const catBar=el('div',{class:'skill-filters',role:'group','aria-label':t('Categorias de skills')});
+  const allChip=button(t('Todas categorias'),()=>{skillUI.category='all';panelKey='';skillPanel();},'skill-chip'+(skillUI.category==='all'?' active':''));
+  allChip.setAttribute('aria-pressed',String(skillUI.category==='all'));
+  catBar.append(allChip);
+  for(const item of categories){
+   const active=skillUI.category===item.category;
+   const chip=button(`${item.category} (${item.count})`,()=>{skillUI.category=item.category;panelKey='';skillPanel();},'skill-chip'+(active?' active':''));
+   chip.setAttribute('aria-pressed',String(active));
+   catBar.append(chip);
+  }
+  toolbar.append(catBar);
+ }
+ searchInput.oninput=()=>{skillUI.query=searchInput.value;renderSkillResults(results);};
+ box.append(toolbar,results);
+ renderSkillResults(results);
+}
 function humanCron(cron){return describeSchedule(cron,t);}
 function editRoutine(r){openDialog(r.name,routineEditor(r,{el,button,t,timezone:state.timezone||detectedTimezone(),save:async body=>{await api('routine',body);$('#dialog').close();await refresh();toast('Rotina atualizada.');}}));}
 function routinePanel(){const box=$('#routines');box.replaceChildren(el('h2',{},t('Rotinas do agente')),el('p',{class:'intro'},t('Defina dias, horários e instruções. Fuso detectado: {zone}. Pausar afeta apenas as próximas execuções.',{zone:state.timezone||detectedTimezone()})));const native=selected==='general-manager'&&state.feedback;if(native)box.append(feedbackUI.routine());const list=state.routines.filter(r=>r.agentId===selected);for(const r of list){const c=el('div',{class:'card'}),h=el('h3',{},r.name);h.append(el('span',{class:'badge'+(r.enabled?' active':'')},r.enabled?t('Ativa'):r.dispatchedAt?t('Já disparada'):t('Pausada')));c.append(h,el('div',{class:'schedule'},describeRoutine(r,t)+' · '+(r.timezone||state.timezone||detectedTimezone())),el('p',{},r.migrationNote));const actions=el('div',{class:'actions'});actions.append(button(t('Revisar instruções'),()=>editRoutine(r)),button(r.dispatchedAt?t('Reagendar'):r.enabled?t('Pausar'):t('Ativar'),async()=>{if(r.dispatchedAt){editRoutine(r);return;}if(r.enabled){await api('routine',{id:r.id,enabled:false});await refresh();}else{const b=el('div');b.append(el('p',{},t('Esta rotina executará no Mac: {schedule}. Ela usará os limites da sua assinatura. Evite manter a mesma rotina ativa no Grok Bot.',{schedule:describeRoutine(r,t)})),el('p',{},r.migrationNote),el('pre',{},r.prompt));b.append(button(t('Ativar esta rotina'),async()=>{await api('routine',{id:r.id,enabled:true});$('#dialog').close();await refresh();toast('Rotina ativada.');},'primary'));openDialog(t('Ativar {name}',{name:r.name}),b);}}));actions.append(button(t('Excluir rotina'),()=>confirmDelete('routine',r),'danger'));c.append(actions);box.append(c);}if(!list.length&&!native)box.append(el('p',{class:'empty'},connected?t('Este agente ainda não tem rotinas.'):t('Conecte o Mac para carregar as rotinas.')));}
@@ -290,7 +412,7 @@ function field(box,label,value='',multiline=false){const id='field-'+crypto.rand
 function choices(box,items,selectedIds=[]){const wrap=el('div',{class:'checkbox-list'}),inputs=[];for(const item of items){const label=el('label'),input=el('input',{type:'checkbox',value:item.id});input.checked=selectedIds.includes(item.id);label.append(input,document.createTextNode(item.name));wrap.append(label);inputs.push(input);}box.append(wrap);return ()=>inputs.filter(i=>i.checked).map(i=>i.value);}
 function editAgent(a){const box=el('div'),name=field(box,t('Nome'),a?.name),description=field(box,t('Papel e instruções'),a?.description,true);box.append(el('h3',{},t('Skills do agente')));const skills=choices(box,state.skills,a?.skills);const browser=el('input',{type:'checkbox'});browser.checked=a?.browser===true;const label=el('label');label.append(browser,document.createTextNode(t(' Usa navegador (execução exclusiva)')));box.append(label,button(t('Salvar agente'),async()=>{const result=await api('agents',{id:a?.id,name:name.value,description:description.value,skills:skills(),browser:browser.checked});$('#dialog').close();await refresh();selectAgent(result.id);toast('Agente salvo.');},'primary'));if(a?.id)box.append(button(t('Excluir agente'),()=>confirmDelete('agent',a),'danger'));openDialog(a?t('Editar agente'):t('Novo agente'),box);}
 function editChannel(c){const box=el('div'),name=field(box,t('Nome do canal'),c?.name),description=field(box,t('Objetivo'),c?.description);box.append(el('p',{},t('Sem menções, todos os participantes respondem. Use @ para chamar apenas agentes específicos.')),el('h3',{},t('Participantes')));const members=choices(box,state.agents,c?.members);box.append(button(t('Salvar canal'),async()=>{const result=await api('channels',{id:c?.id,name:name.value,description:description.value,members:members()});$('#dialog').close();await refresh();selectAgent('channel:'+result.id);},'primary'));openDialog(c?t('Editar canal'):t('Novo canal'),box);}
-function editSkill(s){if(s?.native||s?.canEdit===false){toast(t('As instruções de skills nativas são gerenciadas pelo sistema.'));return;}const box=el('div'),name=field(box,t('Nome'),s?.name),description=field(box,t('Descrição'),s?.description),instructions=field(box,t('Instruções completas (Markdown)'),s?.instructions,true);instructions.classList.add('skill-editor');box.append(button(t('Salvar skill'),async()=>{await api('skills',{id:s?.id,name:name.value,description:description.value,instructions:instructions.value});$('#dialog').close();await refresh();toast('Skill salva. Associe-a ao agente em Editar agente.');},'primary'));if(s?.id)box.append(button(t('Excluir skill'),()=>confirmDelete('skill',s),'danger'));openDialog(s?t('Editar skill'):t('Nova skill'),box);}
+function editSkill(s){if(s?.native||s?.canEdit===false){toast(t('As instruções de skills nativas são gerenciadas pelo sistema.'));return;}const box=el('div'),name=field(box,t('Nome'),s?.name),category=field(box,t('Categoria'),s?.category==='Geral'?'':(s?.category||'')),description=field(box,t('Descrição'),s?.description),instructions=field(box,t('Instruções completas (Markdown)'),s?.instructions,true),error=el('p',{class:'skill-error',role:'alert'});category.placeholder=t('Ex.: Operações, Código, Pesquisa');instructions.classList.add('skill-editor');box.append(error,button(t('Salvar skill'),async()=>{error.textContent='';try{const saved=await api('skills',{id:s?.id,name:name.value,category:category.value,description:description.value,instructions:instructions.value});skillPreviewLoader.invalidate(s?.id||saved?.id);$('#dialog').close();panelKey='';await refresh();toast('Skill salva. Associe-a ao agente em Editar agente.');}catch(e){error.textContent=t(e.message||'Não foi possível salvar a skill.');}},'primary'));if(s?.id)box.append(button(t('Excluir skill'),()=>confirmDelete('skill',s),'danger'));openDialog(s?t('Editar skill'):t('Nova skill'),box);}
 const creation=el('div',{class:'creation-control'});
 const createTrigger=button('',()=>toggleCreation(createMenu.hidden),'icon-button');
 createTrigger.append(icon('plus'));createTrigger.setAttribute('aria-label',t('Adicionar agente ou canal'));createTrigger.title=t('Adicionar agente ou canal');createTrigger.setAttribute('aria-haspopup','menu');createTrigger.setAttribute('aria-expanded','false');createTrigger.setAttribute('aria-controls','create-menu');
