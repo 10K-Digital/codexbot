@@ -250,6 +250,14 @@ function clientPrincipal(req,remoteOK){
  return c?{id:c.id,agentIds:c.agentIds}:null;
 }
 const a2a=createA2A({catalog,state,enqueue,persist,cancel:cancelJob,attachments,baseUrl:REMOTE||`http://127.0.0.1:${PORT}`,pendingFor:job=>[...pending.values()].filter(r=>!r.response&&r.agentId===job.agentId&&running.get(r.agentId)?.id===job.id),answerInput:async(job,text)=>{const r=[...pending.values()].find(r=>!r.response&&r.agentId===job.agentId&&r.method==='item/tool/requestUserInput');if(!r||r.params.questions?.length!==1)throw Error('Responda às perguntas no painel.');decide(r.id,{answers:{[r.params.questions[0].id]:text}});}});
+const sendIdempotency=new Map();
+function rememberSendIdempotency(key,payload){
+ sendIdempotency.set(key,payload);
+ if(sendIdempotency.size>500){
+  const oldest=sendIdempotency.keys().next().value;
+  if(oldest!==undefined)sendIdempotency.delete(oldest);
+ }
+}
 const server=http.createServer(async(req,res)=>{
  const origin=req.headers.origin,host=req.headers.host;
  res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer');
@@ -317,8 +325,16 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/threads')return send(201,messageThreads.create(b.messageId));
    if(url.pathname==='/api/send'){const branch=b.threadId?messageThreads.get(b.threadId):null;if(b.threadId&&!branch)throw Error('Thread desconhecida.');if(branch){if(branch.baseConversationId.startsWith('channel:'))b.channelId=branch.baseConversationId.slice(8);else b.agentId=branch.baseConversationId;}const channel=b.channelId?state.channels.find(c=>c.id===b.channelId):null;if(b.channelId&&!channel)throw Error('Canal não encontrado.');
     const pool=channel?catalog.agents.filter(a=>channel.members.includes(a.id)):catalog.agents;const defaults=channel?channel.members:[b.agentId];const targets=resolveTargets(b.text||'',pool,defaults);
-    if(!targets.length)throw Error('Adicione um agente ao canal para enviar mensagens.');if(targets.some(id=>!byAgent.has(id)))throw Error('Agente desconhecido.');if(state.jobs.filter(j=>['queued','running','waiting'].includes(j.status)).length+targets.length>40)throw Error('Fila cheia.');
-    const conversationId=branch?.id||(channel?'channel:'+channel.id:b.agentId);const jobs=targets.map((id,i)=>enqueue(id,b.text,{attachments:b.attachments||[],conversationId,suppressUser:i>0}));return send(202,{jobId:jobs[0].id,jobIds:jobs.map(j=>j.id)});}
+    if(!targets.length)throw Error('Adicione um agente ao canal para enviar mensagens.');if(targets.some(id=>!byAgent.has(id)))throw Error('Agente desconhecido.');
+    const conversationId=branch?.id||(channel?'channel:'+channel.id:b.agentId);
+    const clientMessageId=typeof b.clientMessageId==='string'&&b.clientMessageId.trim()&&b.clientMessageId.length<=128?b.clientMessageId.trim():'';
+    const idemKey=clientMessageId?conversationId+':'+clientMessageId:'';
+    if(idemKey&&sendIdempotency.has(idemKey))return send(202,sendIdempotency.get(idemKey));
+    if(state.jobs.filter(j=>['queued','running','waiting'].includes(j.status)).length+targets.length>40)throw Error('Fila cheia.');
+    const jobs=targets.map((id,i)=>enqueue(id,b.text,{attachments:b.attachments||[],conversationId,suppressUser:i>0}));
+    const responsePayload={jobId:jobs[0].id,jobIds:jobs.map(j=>j.id)};
+    if(idemKey)rememberSendIdempotency(idemKey,responsePayload);
+    return send(202,responsePayload);}
    if(url.pathname==='/api/agents/delete')return send(200,manage.deleteAgent(b));
    if(url.pathname==='/api/agents'){return send(200,manage.agent(b));}
    if(url.pathname==='/api/skills/delete')return send(200,manage.deleteSkill(b));
@@ -333,7 +349,7 @@ const server=http.createServer(async(req,res)=>{
    return send(404,{error:'Rota desconhecida'});
   }
   if(req.method!=='GET')return send(405,{error:'Método não permitido'});
-  const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
+  const files={'/message-queue.mjs':'message-queue.mjs','/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
   res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));
