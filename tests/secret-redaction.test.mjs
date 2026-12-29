@@ -527,3 +527,73 @@ test('redactPemBlocks stays strictly linear on 500KB of repeated unclosed BEGIN 
   assert.ok(out.includes('[REDACTED:private-key]'));
   assert.ok(elapsedMs < 250, `Expected linear-time PEM scan (<250ms), took ${elapsedMs.toFixed(1)}ms`);
 });
+
+test('redacts single-line, per-line-prefixed, and single-chunk JSON-escaped PEM blocks (H-A, H-B, L1)', () => {
+  const beginPriv = '-----BEGIN ' + 'PRIVATE KEY-----';
+  const endPriv = '-----END ' + 'PRIVATE KEY-----';
+
+  // Single-line space-separated PEM (env/CI style)
+  const singleLine = `PRIVATE_KEY="${beginPriv} MIIEFakePart1 MIIEFakePart2 ${endPriv}"`;
+  const outSingle = redactText(singleLine);
+  assert.ok(!outSingle.includes('MIIEFakePart1'));
+  assert.ok(!outSingle.includes('MIIEFakePart2'));
+  assert.ok(outSingle.includes('[REDACTED:private-key]'));
+
+  // Per-line-prefixed PEM (docker/CI logs)
+  const prefixed = `[stderr] ${beginPriv}\n[stderr] MIIEFakeLine1\n[stderr] Qw\n[stderr] ${endPriv}\n[stderr] ok`;
+  const outPrefixed = redactText(prefixed);
+  assert.ok(!outPrefixed.includes('MIIEFakeLine1'));
+  assert.ok(!outPrefixed.includes('Qw'));
+  assert.ok(outPrefixed.includes('[REDACTED:private-key]'));
+  assert.ok(outPrefixed.includes('[stderr] ok'));
+
+  // Stream redactor: single-chunk JSON-escaped PEM (H-B)
+  const stream = createStreamRedactor();
+  const jsonEscapedLine = `{"k":"${beginPriv}\\nMIIEFakeJsonStreamBody\\n${endPriv}","n":1}\n`;
+  const outStream = stream.push(jsonEscapedLine) + stream.flush();
+  assert.ok(!outStream.includes('MIIEFakeJsonStreamBody'));
+  assert.ok(outStream.includes('[REDACTED:private-key]'));
+  assert.ok(outStream.includes('"n":1'));
+});
+
+test('handles quoted passphrases with spaces, apostrophes, escaped quotes, and trailing-dash tokens (M-C, L2)', () => {
+  const input = [
+    'passphrase="correct horse battery staple"',
+    '{"password":"it\'s-a-long-secret"}',
+    '{"password":"abc\\"defghijkl"}',
+    'https://api.telegram.org/bot123456789:FakeTelegramTokenEndingWithDash012-/getMe',
+  ].join('\n');
+
+  const out = redactText(input);
+  assert.ok(!out.includes('correct horse'));
+  assert.ok(!out.includes('battery staple'));
+  assert.ok(!out.includes("it's-a-long-secret"));
+  assert.ok(!out.includes('defghijkl'));
+  assert.ok(!out.includes('FakeTelegramTokenEndingWithDash012-'));
+});
+
+test('stream redactor does not leak split token on lines exceeding maxLineHold (M-A)', () => {
+  const stream = createStreamRedactor({ overlapSize: 128, maxLineHold: 1024 });
+  const prefix = 'word '.repeat(250); // 1250 chars > maxLineHold
+  const splitIdx = 22;
+  const part1 = prefix + FAKE_GITHUB_TOKEN.slice(0, splitIdx);
+  const part2 = FAKE_GITHUB_TOKEN.slice(splitIdx) + ' tail\n';
+
+  const out = stream.push(part1) + stream.push(part2) + stream.flush();
+  assert.ok(!out.includes(FAKE_GITHUB_TOKEN));
+  assert.ok(!out.includes(FAKE_GITHUB_TOKEN.slice(splitIdx)));
+  assert.ok(out.includes('tail'));
+});
+
+test('redactValue handles revoked function Proxy, object Error.code, and numeric tokens count (L4, L5, L6)', () => {
+  const { proxy: revokedFn, revoke } = Proxy.revocable(() => {}, {});
+  revoke();
+  assert.equal(redactValue(revokedFn), '[Unreadable]');
+
+  const err = Object.assign(new Error('fail'), { code: { token: 'fake-err-code-token' } });
+  const outErr = redactValue(err);
+  assert.equal(outErr.code.token, '[REDACTED:sensitive-field]');
+
+  const usage = redactValue({ tokens: 500 });
+  assert.equal(usage.tokens, 500);
+});

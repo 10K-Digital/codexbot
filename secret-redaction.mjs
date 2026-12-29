@@ -39,7 +39,6 @@ const SENSITIVE_KEY_EXACT = new Set([
   'secretaccesskey',
   'accesskey',
   'token',
-  'tokens',
   'jwt',
   'auth',
   'apikey',
@@ -226,67 +225,84 @@ function isPrivatePemHeader(headerLine) {
 function isPemBodyLine(trimmedLine) {
   if (trimmedLine.length === 0) return true;
   if (/^(Proc-Type|DEK-Info|Version|Comment|Hash|Charset):/i.test(trimmedLine)) return true;
-  // Base64 or OpenPGP armored checksum line (=xxxx)
-  return /^=?[A-Za-z0-9+/=]{4,}$/.test(trimmedLine);
+  // Base64 or OpenPGP armored checksum line (=xxxx), including short 1-3 char final lines
+  return /^=?[A-Za-z0-9+/=]{1,}$/.test(trimmedLine);
 }
 
 /**
  * Strictly O(n) single-pass PEM private key block redaction.
  * Handles:
  * - Complete PEM blocks (RSA, EC, OPENSSH, ENCRYPTED, PGP PRIVATE KEY BLOCK, etc.)
- * - Truncated PEM blocks (with real newlines or JSON-escaped `\\n`)
- * - Stray `-----BEGIN foo` followed by a real private key header without skipping the real key
+ *   including single-line, per-line-prefixed (`[stderr] ...`), and JSON-escaped (`\n` / `\\n`).
+ * - Truncated/unterminated PEM blocks (falling back to line-bounded base64 scanning).
+ * - Stray `-----BEGIN foo` followed by a real private key header without skipping the real key.
  */
-function redactPemBlocks(input, placeholderFn, stats) {
+function redactPemBlocks(input, placeholderFn, stats, maxPemBytes = DEFAULT_STREAM_MAX_PEM_BYTES) {
   if (!input.includes(PEM_BEGIN_PREFIX)) return input;
 
-  let out = '';
+  const hasAnyEnd = input.includes(PEM_END_PREFIX);
+  // Cache the next known occurrence of each END marker so repeated unclosed headers stay strictly O(n)
+  const nextEndCache = new Map();
+  const parts = [];
   let cursor = 0;
 
   while (cursor < input.length) {
     const beginIdx = input.indexOf(PEM_BEGIN_PREFIX, cursor);
     if (beginIdx === -1) {
-      out += input.slice(cursor);
+      parts.push(input.slice(cursor));
       break;
     }
 
-    // Header closing `-----` must be on the same line (and within 80 chars)
-    const lineEndForHeader = input.indexOf('\n', beginIdx);
-    const escapedNlForHeader = input.indexOf('\\n', beginIdx);
-    const maxHeaderEnd = Math.min(
-      input.length,
-      beginIdx + 96,
-      lineEndForHeader === -1 ? input.length : lineEndForHeader,
-      escapedNlForHeader === -1 ? input.length : escapedNlForHeader,
-    );
+    // Search for header end ONLY within a bounded 96-char window (strictly O(1) per header)
+    const headerWindow = input.slice(beginIdx, beginIdx + 96);
+    const nlInWindow = headerWindow.indexOf('\n');
+    const escNlInWindow = headerWindow.indexOf('\\n');
+    let maxHeaderLen = headerWindow.length;
+    if (nlInWindow !== -1 && nlInWindow < maxHeaderLen) maxHeaderLen = nlInWindow;
+    if (escNlInWindow !== -1 && escNlInWindow < maxHeaderLen) maxHeaderLen = escNlInWindow;
 
-    const headerEndIdx = input.indexOf('-----', beginIdx + PEM_BEGIN_PREFIX.length);
-    if (headerEndIdx === -1 || headerEndIdx + 5 > maxHeaderEnd) {
-      // Not a valid single-line PEM header; advance past `-----BEGIN ` so we don't skip a real header on the next line
-      out += input.slice(cursor, beginIdx + PEM_BEGIN_PREFIX.length);
+    const relHeaderEnd = headerWindow.indexOf('-----', PEM_BEGIN_PREFIX.length);
+    if (relHeaderEnd === -1 || relHeaderEnd + 5 > maxHeaderLen) {
+      parts.push(input.slice(cursor, beginIdx + PEM_BEGIN_PREFIX.length));
       cursor = beginIdx + PEM_BEGIN_PREFIX.length;
       continue;
     }
 
+    const headerEndIdx = beginIdx + relHeaderEnd;
     const headerLine = input.slice(beginIdx, headerEndIdx + 5);
     if (!isPrivatePemHeader(headerLine)) {
-      out += input.slice(cursor, headerEndIdx + 5);
+      parts.push(input.slice(cursor, headerEndIdx + 5));
       cursor = headerEndIdx + 5;
       continue;
     }
 
-    out += input.slice(cursor, beginIdx);
+    parts.push(input.slice(cursor, beginIdx));
     const keyLabel = headerLine.slice(PEM_BEGIN_PREFIX.length, -5);
     const expectedEnd = `${PEM_END_PREFIX}${keyLabel}-----`;
 
     recordHit(stats, 'private-key');
-    out += placeholderFn('private-key');
+    parts.push(placeholderFn('private-key'));
 
-    // Detect whether this PEM block uses literal newlines or JSON-escaped `\n`
-    let scan = headerEndIdx + 5;
+    const bodyStart = headerEndIdx + 5;
+
+    // Fast path (strictly O(n) amortized via nextEndCache):
+    // If matching END marker exists within maxPemBytes, redact everything up to it.
+    if (hasAnyEnd) {
+      let cachedEnd = nextEndCache.get(expectedEnd);
+      if (cachedEnd === undefined || (cachedEnd !== -1 && cachedEnd < bodyStart)) {
+        cachedEnd = input.indexOf(expectedEnd, bodyStart);
+        nextEndCache.set(expectedEnd, cachedEnd);
+      }
+      if (cachedEnd !== -1 && cachedEnd - bodyStart <= maxPemBytes) {
+        cursor = cachedEnd + expectedEnd.length;
+        continue;
+      }
+    }
+
+    // Fallback for unterminated/truncated PEM blocks: line-bounded base64 scan
+    let scan = bodyStart;
     const usesEscapedNl =
-      input.startsWith('\\n', scan) ||
-      (input.startsWith('\\r\\n', scan));
+      input.startsWith('\\n', scan) || input.startsWith('\\r\\n', scan);
     const sep = usesEscapedNl ? '\\n' : '\n';
     if (usesEscapedNl) {
       scan += input.startsWith('\\r\\n', scan) ? 4 : 2;
@@ -314,16 +330,9 @@ function redactPemBlocks(input, placeholderFn, stats) {
       }
       const trimmed = rawLine.trim();
 
-      if (trimmed === expectedEnd || trimmed.startsWith(expectedEnd)) {
-        const endPos = scan + rawLine.indexOf(expectedEnd) + expectedEnd.length;
-        scan = endPos;
-        break;
-      }
-
       if (trimmed.length === 0) {
         blankLinesSeen += 1;
         scan = nextSep === -1 ? input.length : nextSep + sep.length;
-        // Allow one blank line after header (e.g. PGP armor) but stop on subsequent blank lines
         if (blankLinesSeen > 1) break;
         continue;
       }
@@ -333,14 +342,13 @@ function redactPemBlocks(input, placeholderFn, stats) {
         continue;
       }
 
-      // Non-PEM line encountered: stop here so trailing logs are preserved
       break;
     }
 
     cursor = scan;
   }
 
-  return out;
+  return parts.join('');
 }
 
 /**
@@ -410,13 +418,13 @@ const TEXT_RULES = [
   // JSON Web Tokens (3 base64url segments starting with eyJ, no upper length cap)
   {
     category: 'jwt',
-    regex: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    regex: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g,
     replace: (_m, _g, ph) => ph,
   },
   // OpenAI / Anthropic API keys (sk-..., sk-proj-..., sk-ant-..., sk-svcacct-...)
   {
     category: 'api-key',
-    regex: /\bsk-(?:proj-|ant-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\b/g,
+    regex: /\bsk-(?:proj-|ant-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
     replace: (_m, _g, ph) => ph,
   },
   // GitHub tokens (classic, fine-grained, OAuth, user-to-server, server-to-server, refresh)
@@ -428,7 +436,7 @@ const TEXT_RULES = [
   // GitLab personal access tokens
   {
     category: 'gitlab-token',
-    regex: /\bglpat-[A-Za-z0-9_-]{20,}\b/g,
+    regex: /\bglpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
     replace: (_m, _g, ph) => ph,
   },
   // AWS Access Key IDs
@@ -471,7 +479,7 @@ const TEXT_RULES = [
   // Telegram bot tokens (both bare and `bot<id>:<token>` in Telegram API URLs)
   {
     category: 'telegram-token',
-    regex: /(?:\bbot|\b)([0-9]{8,10}:[A-Za-z0-9_-]{35})\b/g,
+    regex: /(?:\bbot|\b)([0-9]{8,10}:[A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])/g,
     replace: (m, g, ph) => (m.startsWith('bot') ? `bot${ph}` : ph),
   },
   // CLI flags: --password val, --token=val, --api-key val, curl -u user:pass
@@ -485,10 +493,18 @@ const TEXT_RULES = [
     regex: /(\bcurl\s+[^\r\n]{0,120}-u\s+["']?)([^\s"'`:]+:[^\s"'`]+)(["']?)/gi,
     replace: (_m, g, ph) => `${g[0]}${ph}${g[2]}`,
   },
-  // JSON-style quoted key-value pairs: "password": "val", "apiKey": "val", "cookie": "sid=..."
+  // Double-quoted key-value pairs (JSON or env/config): "password": "it's a \"secret\"", passphrase="correct horse"
   {
     category: 'kv-secret',
-    regex: /(["'])([A-Za-z0-9_.-]{2,64})\1(\s*:\s*["'])([^"'\r\n]{4,})(["'])/g,
+    regex: /(["']?)([A-Za-z0-9_.-]{2,64})\1(\s*[:=]\s*")((?:[^"\\\r\n]|\\.){4,})(")/g,
+    shouldRedact: (g) => isSensitiveKey(g[1]),
+    valueIndex: 3,
+    replace: (_m, g, ph) => `${g[0]}${g[1]}${g[0]}${g[2]}${ph}${g[4]}`,
+  },
+  // Single-quoted key-value pairs: 'password': 'say "hi" secret', passphrase='correct horse'
+  {
+    category: 'kv-secret',
+    regex: /(["']?)([A-Za-z0-9_.-]{2,64})\1(\s*[:=]\s*')((?:[^'\\\r\n]|\\.){4,})(')/g,
     shouldRedact: (g) => isSensitiveKey(g[1]),
     valueIndex: 3,
     replace: (_m, g, ph) => `${g[0]}${g[1]}${g[0]}${g[2]}${ph}${g[4]}`,
@@ -670,7 +686,11 @@ export function redactValue(value, options = {}) {
       return redactBoundedString(val.toString());
     }
     if (type === 'function') {
-      return `[Function: ${val.name || 'anonymous'}]`;
+      try {
+        return `[Function: ${val.name || 'anonymous'}]`;
+      } catch {
+        return '[Unreadable]';
+      }
     }
 
     // Object types
@@ -745,7 +765,7 @@ export function redactValue(value, options = {}) {
           out.stack = redactBoundedString(val.stack);
         }
         if (val.code !== undefined) {
-          out.code = typeof val.code === 'string' ? redactBoundedString(val.code) : val.code;
+          out.code = visit(val.code, depth + 1);
         }
         if (val.cause !== undefined) {
           out.cause = visit(val.cause, depth + 1);
@@ -949,19 +969,21 @@ export function createStreamRedactor(options = {}) {
 
     while (buffer.length > 0) {
       if (inPemBlock) {
+        // First check if the matching END marker is anywhere in the buffer
+        // (handles single-line, space-separated, JSON-escaped, and prefixed PEMs).
+        const endIdx = buffer.indexOf(pemExpectedEnd);
+        if (endIdx !== -1) {
+          buffer = buffer.slice(endIdx + pemExpectedEnd.length);
+          inPemBlock = false;
+          pemExpectedEnd = '';
+          pemBytesSeen = 0;
+          pemBlankLines = 0;
+          searchFrom = 0;
+          continue;
+        }
+
         const nlIdx = buffer.indexOf('\n');
         if (nlIdx === -1) {
-          // Wait for complete line unless buffer is huge
-          if (buffer.includes(pemExpectedEnd)) {
-            const endIdx = buffer.indexOf(pemExpectedEnd);
-            buffer = buffer.slice(endIdx + pemExpectedEnd.length);
-            inPemBlock = false;
-            pemExpectedEnd = '';
-            pemBytesSeen = 0;
-            pemBlankLines = 0;
-            searchFrom = 0;
-            continue;
-          }
           if (buffer.length > maxPemBytes) {
             inPemBlock = false;
             pemExpectedEnd = '';
@@ -975,17 +997,6 @@ export function createStreamRedactor(options = {}) {
 
         const rawLine = buffer.slice(0, nlIdx);
         const trimmed = rawLine.trim();
-
-        if (trimmed === pemExpectedEnd || trimmed.startsWith(pemExpectedEnd)) {
-          const endPos = rawLine.indexOf(pemExpectedEnd) + pemExpectedEnd.length;
-          buffer = buffer.slice(endPos);
-          inPemBlock = false;
-          pemExpectedEnd = '';
-          pemBytesSeen = 0;
-          pemBlankLines = 0;
-          searchFrom = 0;
-          continue;
-        }
 
         if (trimmed.length === 0) {
           pemBlankLines += 1;
@@ -1007,7 +1018,7 @@ export function createStreamRedactor(options = {}) {
           continue;
         }
 
-        // Non-PEM line encountered: exit PEM mode without consuming this line
+        // Non-PEM line encountered with no END marker in buffer: exit PEM mode without consuming this line
         inPemBlock = false;
         pemExpectedEnd = '';
         pemBytesSeen = 0;
@@ -1097,9 +1108,26 @@ export function createStreamRedactor(options = {}) {
         return pemEmitted;
       }
 
-      // Single line exceeded maxLineHold: redact the whole buffer and keep a small trailing overlap
+      // Single line exceeded maxLineHold: split on the RAW buffer at whitespace/delimiter
+      // before the retained overlap tail so we never partially redact a token split across pushes.
+      const cutLimit = Math.max(0, buffer.length - overlapSize);
+      let rawCut = -1;
+      for (let i = cutLimit; i > 0; i -= 1) {
+        const ch = buffer[i - 1];
+        if (ch === ' ' || ch === '\t' || ch === ',' || ch === ';' || ch === '&' || ch === '}') {
+          rawCut = i;
+          break;
+        }
+      }
+      if (rawCut > 0) {
+        const head = buffer.slice(0, rawCut);
+        buffer = buffer.slice(rawCut);
+        return pemEmitted + redactText(head, streamTextOpts);
+      }
+
+      // No whitespace/delimiter in the entire >maxLineHold line: redact and emit up to overlap
       const redacted = redactText(buffer, streamTextOpts);
-      const cut = Math.max(0, redacted.length - Math.min(overlapSize, 256));
+      const cut = Math.max(0, redacted.length - overlapSize);
       const head = redacted.slice(0, cut);
       buffer = redacted.slice(cut);
       return pemEmitted + head;
