@@ -404,3 +404,68 @@ test('synthetic 1,000-event batch records, rotates, and reports accurately', () 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('regression: missing cachedInputTokens, total-only pricing, duration baseline count, and chmod 0600', () => {
+  const dir = makeTempDir();
+  try {
+    const ledgerPath = path.join(dir, 'perm.jsonl');
+    fs.writeFileSync(ledgerPath, '', { mode: 0o644 });
+    const ledger = createUsageLedger({ filePath: ledgerPath });
+    ledger.record({
+      eventId: 'p1',
+      timestamp: '2026-12-29T10:00:00.000Z',
+      model: 'model-a',
+      routine: 'r1',
+      inputTokens: 100,
+      outputTokens: 50,
+      durationMs: 500,
+    });
+    const mode = fs.statSync(ledgerPath).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    // Persisted record missing cachedInputTokens must be rejected as corrupted
+    const missingCached = {
+      schemaVersion: 1,
+      eventId: 'bad-cached',
+      timestamp: '2026-12-29T10:01:00.000Z',
+      model: 'model-a',
+      routine: 'r1',
+      threadId: null,
+      status: 'ok',
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      durationMs: 500,
+    };
+    fs.appendFileSync(ledgerPath, `${JSON.stringify(missingCached)}\n`, 'utf8');
+    const { events, stats } = readUsageLedger(ledgerPath);
+    assert.equal(events.length, 1);
+    assert.equal(stats.corruptedLines, 1);
+
+    // Total-only event & empty pricing entry must be unpriced
+    const totalOnly = normalizeUsageEvent({
+      eventId: 'tot-1',
+      timestamp: '2026-12-29T10:02:00.000Z',
+      model: 'model-empty',
+      totalTokens: 100,
+    });
+    const cost = estimateCost([totalOnly], { 'model-empty': {} });
+    assert.equal(cost.pricedRuns, 0);
+    assert.deepEqual(cost.unpricedModels, ['model-empty']);
+
+    // Duration spike must NOT trigger when fewer than minBaselineRuns positive durations exist
+    const baseTs = Date.parse('2026-12-29T10:00:00.000Z');
+    const sparseDurations = [
+      normalizeUsageEvent({ eventId: 'd1', timestamp: baseTs, model: 'm', routine: 'r', totalTokens: 100, durationMs: 1000 }),
+      normalizeUsageEvent({ eventId: 'd2', timestamp: baseTs + 1000, model: 'm', routine: 'r', totalTokens: 100, durationMs: 0 }),
+      normalizeUsageEvent({ eventId: 'd3', timestamp: baseTs + 2000, model: 'm', routine: 'r', totalTokens: 100, durationMs: 0 }),
+      normalizeUsageEvent({ eventId: 'd4', timestamp: baseTs + 3000, model: 'm', routine: 'r', totalTokens: 100, durationMs: 0 }),
+      normalizeUsageEvent({ eventId: 'd5', timestamp: baseTs + 4000, model: 'm', routine: 'r', totalTokens: 100, durationMs: 0 }),
+      normalizeUsageEvent({ eventId: 'd6', timestamp: baseTs + 5000, model: 'm', routine: 'r', totalTokens: 100, durationMs: 20_000 }),
+    ];
+    const { anomalies } = detectAnomalies(sparseDurations);
+    assert.equal(anomalies.some((a) => a.type === 'duration_spike'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -193,7 +193,9 @@ function isPersistedRecordShape(parsed) {
   if (typeof parsed.eventId !== 'string' || !parsed.eventId.trim()) return false;
   if (typeof parsed.timestamp !== 'string' || !Number.isFinite(Date.parse(parsed.timestamp))) return false;
   if (typeof parsed.model !== 'string' || !parsed.model.trim()) return false;
+  if (typeof parsed.status !== 'string' || !VALID_STATUSES.has(parsed.status.trim().toLowerCase())) return false;
   if (typeof parsed.inputTokens !== 'number' || typeof parsed.outputTokens !== 'number') return false;
+  if (typeof parsed.cachedInputTokens !== 'number') return false;
   if (typeof parsed.totalTokens !== 'number' || typeof parsed.durationMs !== 'number') return false;
   return true;
 }
@@ -217,11 +219,7 @@ function parseLedgerLine(line) {
   }
 }
 
-/**
- * Reads and deduplicates events from an append-only JSONL ledger and its rotated
- * files, tolerating truncated or corrupted lines without inventing missing fields.
- */
-export function readUsageLedger(filePath, options = {}) {
+function readUsageLedgerUnlocked(filePath, options = {}) {
   const maxRotatedFiles = sanitizeNonNegativeInt(
     options.maxRotatedFiles,
     'maxRotatedFiles',
@@ -293,25 +291,70 @@ export function readUsageLedger(filePath, options = {}) {
   return { events, stats };
 }
 
+/**
+ * Reads and deduplicates events from an append-only JSONL ledger and its rotated
+ * files, synchronized with writers so concurrent rotation cannot omit records.
+ */
+export function readUsageLedger(filePath, options = {}) {
+  const resolved = path.resolve(filePath);
+  const parentDir = path.dirname(resolved);
+  if (!fs.existsSync(parentDir)) {
+    return readUsageLedgerUnlocked(resolved, options);
+  }
+  const lockPath = `${resolved}.lock`;
+  return withFileLock(lockPath, () => readUsageLedgerUnlocked(resolved, options));
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function tryBreakStaleLock(lockPath) {
+  let raw;
+  let stat;
+  try {
+    stat = fs.statSync(lockPath);
+    raw = fs.readFileSync(lockPath, 'utf8').trim();
+  } catch {
+    return;
+  }
+  const [pidStr] = raw.split(':');
+  const ownerPid = Number(pidStr);
+  // Never break a lock owned by a live process
+  if (Number.isInteger(ownerPid) && ownerPid > 0 && isProcessAlive(ownerPid)) {
+    return;
+  }
+  // Only reclaim if the owner PID is dead or lock is malformed and past LOCK_STALE_MS
+  if ((Number.isInteger(ownerPid) && ownerPid > 0) || Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore race
+    }
+  }
+}
+
 function withFileLock(lockPath, fn) {
+  const token = `${process.pid}:${crypto.randomUUID()}`;
   let fd = null;
   for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, token, 'utf8');
       break;
     } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // Lock disappeared between open and stat; retry immediately
-        continue;
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        fd = null;
       }
-      // Brief synchronous pause using Atomics.wait
+      if (!err || err.code !== 'EEXIST') throw err;
+      tryBreakStaleLock(lockPath);
       const sab = new SharedArrayBuffer(4);
       Atomics.wait(new Int32Array(sab), 0, 0, 5);
     }
@@ -328,7 +371,11 @@ function withFileLock(lockPath, fn) {
       // ignore
     }
     try {
-      fs.unlinkSync(lockPath);
+      // Only unlink if we still own the lock
+      const current = fs.readFileSync(lockPath, 'utf8').trim();
+      if (current === token) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
       // ignore
     }
@@ -395,7 +442,7 @@ export function createUsageLedger(options) {
     const fp = computeLedgerFingerprint(filePath, maxRotatedFiles);
     if (fp === lastFingerprint) return;
     const nextIds = new Set();
-    const { events } = readUsageLedger(filePath, { maxRotatedFiles });
+    const { events } = readUsageLedgerUnlocked(filePath, { maxRotatedFiles });
     for (const event of events) {
       nextIds.add(event.eventId);
     }
@@ -443,6 +490,11 @@ export function createUsageLedger(options) {
     const payload = !rotated && needsPrefix ? `\n${baseLine}` : baseLine;
 
     fs.appendFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
     if (rotated) {
       // Re-sync retained IDs after pruning oldest rotated file
       lastFingerprint = null;
@@ -594,7 +646,13 @@ export function estimateCost(events, pricingTable, options = {}) {
 
     const hasInputRate = Object.hasOwn(rate, 'inputPer1M') && rate.inputPer1M !== undefined && rate.inputPer1M !== null;
     const hasOutputRate = Object.hasOwn(rate, 'outputPer1M') && rate.outputPer1M !== undefined && rate.outputPer1M !== null;
-    if ((event.inputTokens > 0 && !hasInputRate) || (event.outputTokens > 0 && !hasOutputRate)) {
+    const isTotalOnlyWithoutBreakdown = event.totalTokens > 0 && event.inputTokens === 0 && event.outputTokens === 0;
+    if (
+      (!hasInputRate && !hasOutputRate) ||
+      isTotalOnlyWithoutBreakdown ||
+      (event.inputTokens > 0 && !hasInputRate) ||
+      (event.outputTokens > 0 && !hasOutputRate)
+    ) {
       unpricedModels.add(event.model);
       continue;
     }
@@ -815,6 +873,98 @@ export function evaluateBudgets(aggregation, budgets = {}) {
   };
 }
 
+class RunningMedian {
+  constructor() {
+    this.low = []; // max-heap
+    this.high = []; // min-heap
+  }
+
+  get size() {
+    return this.low.length + this.high.length;
+  }
+
+  push(val) {
+    if (this.low.length === 0 || val <= this.low[0]) {
+      this._pushMax(this.low, val);
+    } else {
+      this._pushMin(this.high, val);
+    }
+    if (this.low.length > this.high.length + 1) {
+      this._pushMin(this.high, this._popMax(this.low));
+    } else if (this.high.length > this.low.length) {
+      this._pushMax(this.low, this._popMin(this.high));
+    }
+  }
+
+  median() {
+    if (this.low.length === 0) return 0;
+    if (this.low.length > this.high.length) return this.low[0];
+    return (this.low[0] + this.high[0]) / 2;
+  }
+
+  _pushMax(heap, val) {
+    heap.push(val);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heap[p] >= heap[i]) break;
+      [heap[p], heap[i]] = [heap[i], heap[p]];
+      i = p;
+    }
+  }
+
+  _popMax(heap) {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length > 0) {
+      heap[0] = last;
+      let i = 0;
+      while (true) {
+        const l = i * 2 + 1;
+        const r = l + 1;
+        let largest = i;
+        if (l < heap.length && heap[l] > heap[largest]) largest = l;
+        if (r < heap.length && heap[r] > heap[largest]) largest = r;
+        if (largest === i) break;
+        [heap[i], heap[largest]] = [heap[largest], heap[i]];
+        i = largest;
+      }
+    }
+    return top;
+  }
+
+  _pushMin(heap, val) {
+    heap.push(val);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heap[p] <= heap[i]) break;
+      [heap[p], heap[i]] = [heap[i], heap[p]];
+      i = p;
+    }
+  }
+
+  _popMin(heap) {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length > 0) {
+      heap[0] = last;
+      let i = 0;
+      while (true) {
+        const l = i * 2 + 1;
+        const r = l + 1;
+        let smallest = i;
+        if (l < heap.length && heap[l] < heap[smallest]) smallest = l;
+        if (r < heap.length && heap[r] < heap[smallest]) smallest = r;
+        if (smallest === i) break;
+        [heap[i], heap[smallest]] = [heap[smallest], heap[i]];
+        i = smallest;
+      }
+    }
+    return top;
+  }
+}
+
 /**
  * Detects anomalous executions relative to each routine's own preceding baseline:
  * - `token_spike`: run far above preceding routine baseline token usage
@@ -875,53 +1025,54 @@ export function detectAnomalies(events, options = {}) {
       p95DurationMs: percentile(durationList, 95),
     });
 
-    // Compare each observed event strictly against its preceding routine history
-    const priorTokens = [];
-    const priorDurations = [];
+    // Compare each observed event strictly against its preceding routine history in O(N log N)
+    const priorTokens = new RunningMedian();
+    const priorDurations = new RunningMedian();
     for (const event of routineEvents) {
       const tsMs = Date.parse(event.timestamp);
-      if (priorTokens.length >= minBaselineRuns && inObservationWindow(tsMs)) {
-        const sortedPriorTokens = priorTokens.slice().sort((a, b) => a - b);
-        const sortedPriorDurations = priorDurations.slice().sort((a, b) => a - b);
-        const baseMedianTokens = median(sortedPriorTokens);
-        const baseMedianDurationMs = median(sortedPriorDurations);
-
-        if (
-          baseMedianTokens > 0 &&
-          event.totalTokens >= minSpikeTokens &&
-          event.totalTokens >= baseMedianTokens * tokenSpikeMultiplier
-        ) {
-          const ratio = Math.round((event.totalTokens / baseMedianTokens) * 100) / 100;
-          anomalies.push({
-            type: 'token_spike',
-            severity: ratio >= tokenSpikeMultiplier * 2 ? 'high' : 'medium',
-            routine,
-            eventId: event.eventId,
-            timestamp: event.timestamp,
-            observed: event.totalTokens,
-            baseline: baseMedianTokens,
-            ratio,
-            message: `Routine "${routine}" consumed ${event.totalTokens} tokens (${ratio}x preceding baseline median ${baseMedianTokens})`,
-          });
+      if (inObservationWindow(tsMs)) {
+        if (priorTokens.size >= minBaselineRuns) {
+          const baseMedianTokens = priorTokens.median();
+          if (
+            baseMedianTokens > 0 &&
+            event.totalTokens >= minSpikeTokens &&
+            event.totalTokens >= baseMedianTokens * tokenSpikeMultiplier
+          ) {
+            const ratio = Math.round((event.totalTokens / baseMedianTokens) * 100) / 100;
+            anomalies.push({
+              type: 'token_spike',
+              severity: ratio >= tokenSpikeMultiplier * 2 ? 'high' : 'medium',
+              routine,
+              eventId: event.eventId,
+              timestamp: event.timestamp,
+              observed: event.totalTokens,
+              baseline: baseMedianTokens,
+              ratio,
+              message: `Routine "${routine}" consumed ${event.totalTokens} tokens (${ratio}x preceding baseline median ${baseMedianTokens})`,
+            });
+          }
         }
 
-        if (
-          baseMedianDurationMs > 0 &&
-          event.durationMs >= minSpikeDurationMs &&
-          event.durationMs >= baseMedianDurationMs * durationSpikeMultiplier
-        ) {
-          const ratio = Math.round((event.durationMs / baseMedianDurationMs) * 100) / 100;
-          anomalies.push({
-            type: 'duration_spike',
-            severity: ratio >= durationSpikeMultiplier * 2 ? 'high' : 'medium',
-            routine,
-            eventId: event.eventId,
-            timestamp: event.timestamp,
-            observed: event.durationMs,
-            baseline: baseMedianDurationMs,
-            ratio,
-            message: `Routine "${routine}" ran for ${event.durationMs}ms (${ratio}x preceding baseline median ${baseMedianDurationMs}ms)`,
-          });
+        if (priorDurations.size >= minBaselineRuns) {
+          const baseMedianDurationMs = priorDurations.median();
+          if (
+            baseMedianDurationMs > 0 &&
+            event.durationMs >= minSpikeDurationMs &&
+            event.durationMs >= baseMedianDurationMs * durationSpikeMultiplier
+          ) {
+            const ratio = Math.round((event.durationMs / baseMedianDurationMs) * 100) / 100;
+            anomalies.push({
+              type: 'duration_spike',
+              severity: ratio >= durationSpikeMultiplier * 2 ? 'high' : 'medium',
+              routine,
+              eventId: event.eventId,
+              timestamp: event.timestamp,
+              observed: event.durationMs,
+              baseline: baseMedianDurationMs,
+              ratio,
+              message: `Routine "${routine}" ran for ${event.durationMs}ms (${ratio}x preceding baseline median ${baseMedianDurationMs}ms)`,
+            });
+          }
         }
       }
       priorTokens.push(event.totalTokens);
