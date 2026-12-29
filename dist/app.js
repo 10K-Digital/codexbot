@@ -291,11 +291,19 @@ async function runServerHistorySearch(query){
  if(!targetId||!normalized||!connected)return;
  const token=searchGuard.begin(targetId);
  try{
-  const r=await api('messages?conversationId='+encodeURIComponent(targetId)+'&q='+encodeURIComponent(query)+'&limit='+DEFAULT_HISTORY_PAGE_SIZE);
-  if(!searchGuard.isCurrent(targetId,token)||selected!==targetId||!normalizeSearchText(chatSearchQuery))return;
-  if(r.messages?.length){
-   searchHitMessages[targetId]=mergeConversationMessages(searchHitMessages[targetId]||[],r.messages);
-   recomputeChatSearch({preserveActive:true,scroll:chatSearchIndex<0});
+  let before='';
+  for(let page=0;page<10;page++){
+   const url='messages?conversationId='+encodeURIComponent(targetId)+'&q='+encodeURIComponent(query)+'&limit='+DEFAULT_HISTORY_PAGE_SIZE+(before?'&before='+encodeURIComponent(before):'');
+   const r=await api(url);
+   if(!searchGuard.isCurrent(targetId,token)||selected!==targetId||!normalizeSearchText(chatSearchQuery))return;
+   if(r.messages?.length){
+    searchHitMessages[targetId]=mergeConversationMessages(searchHitMessages[targetId]||[],r.messages);
+    recomputeChatSearch({preserveActive:true,scroll:chatSearchIndex<0});
+   }
+   if(!r.hasMore||!r.messages?.length)break;
+   const oldestId=r.messages[0]?.id;
+   if(!oldestId||oldestId===before)break;
+   before=oldestId;
   }
  }catch{}
 }
@@ -359,11 +367,9 @@ function renderSkillResults(container){
   }
   const actions=el('div',{class:'actions'});
   const expanded=skillUI.expanded.has(s.id);
-  actions.append(button(expanded?t('Ocultar prévia'):t('Prévia local'),async()=>{
+  actions.append(button(expanded?t('Ocultar prévia'):t('Prévia local'),()=>{
    if(skillUI.expanded.has(s.id)){skillUI.expanded.delete(s.id);renderSkillResults(container);return;}
    skillUI.expanded.add(s.id);renderSkillResults(container);
-   await skillPreviewLoader.load(s);
-   const target=$('#skill-results');if(tab==='skills'&&target)renderSkillResults(target);
   }));
   actions.append(button(t('Editar skill'),async()=>{
    const loaded=await skillPreviewLoader.load(s,{force:true});
@@ -468,7 +474,7 @@ function saveDraft(){draftStore.set(selected,$('#prompt').value);}
 function resizePrompt(){const p=$('#prompt');p.style.height='auto';p.style.height=Math.min(p.scrollHeight,matchMedia('(max-width:760px)').matches?150:200)+'px';}
 $('#prompt').value=draftStore.get(selected);
 $('#prompt').oninput=()=>{saveDraft();resizePrompt();mentionMenu();};
-$('#composer').onsubmit=async e=>{e.preventDefault();if(sending)return;const input=$('#prompt'),text=input.value.trim();const files=attachmentQueue.readyAttachments(selected);if(!text&&!files.length&&!attachmentQueue.items(selected).length)return;if(attachmentQueue.hasActiveUploads(selected)){toast('Aguarde o envio dos anexos.');return;}if(attachmentQueue.hasFailedUploads(selected)){toast('Resolva ou remova os anexos com falha antes de enviar.');return;}if(!text&&!files.length)return;const target=selected;sending=true;render();renderFiles();try{await send(target,text,files);attachmentQueue.removeSent(target,files.map(f=>f.id));draftStore.clear(target);if(selected===target&&input.value.trim()===text){input.value='';resizePrompt();}$('#messages').scrollTop=$('#messages').scrollHeight;}catch(e){toast('Não confirmamos o envio. Confira a conversa antes de reenviar. Seu rascunho foi preservado.');}finally{sending=false;render();renderFiles();}};
+$('#composer').onsubmit=async e=>{e.preventDefault();if(sending)return;const input=$('#prompt'),text=input.value.trim();const files=attachmentQueue.readyAttachments(selected);if(!text&&!files.length&&!attachmentQueue.items(selected).length)return;if(attachmentQueue.hasActiveUploads(selected)){toast('Aguarde o envio dos anexos.');return;}if(attachmentQueue.hasFailedUploads(selected)){toast('Resolva ou remova os anexos com falha antes de enviar.');return;}if(!text&&!files.length)return;const target=selected;sending=true;render();renderFiles();try{await send(target,text,files);attachmentQueue.removeSent(target,files.map(f=>f.id));if(selected===target&&input.value.trim()===text){draftStore.clear(target);input.value='';resizePrompt();}else if(selected!==target&&draftStore.get(target).trim()===text){draftStore.clear(target);}if(selected===target)$('#messages').scrollTop=$('#messages').scrollHeight;}catch(e){toast('Não confirmamos o envio. Confira a conversa antes de reenviar. Seu rascunho foi preservado.');}finally{sending=false;render();renderFiles();}};
 $('#prompt').onkeydown=e=>{if(mentionKey(e))return;if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(pointer:fine)').matches){e.preventDefault();if(!$('#send').disabled)$('#composer').requestSubmit();}};
 if(document.modelContext?.registerTool){const lifecycle=new AbortController();addEventListener('pagehide',()=>lifecycle.abort(),{once:true});for(const tool of [{name:'list_team_agents',description:t('Lê os agentes e seu estado neste painel.'),inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true},execute:async()=>{await refresh();return {connected,pairingPresent:!!device,error:connectionIssue||null,agents:state.agents.map(a=>({id:a.id,name:a.name}))};}},{name:'send_agent_task',description:t('Envia uma tarefa para execução por um agente no Mac conectado. Usa os limites da assinatura.'),inputSchema:{type:'object',properties:{agentId:{type:'string'},text:{type:'string'}},required:['agentId','text'],additionalProperties:false},annotations:{readOnlyHint:false},execute:async input=>{if(!input||typeof input.text!=='string'||!input.text.trim()||!state.agents.some(a=>a.id===input.agentId))throw Error(t('Agente ou texto inválido.'));selectAgent(input.agentId);setTab('chat');return send(input.agentId,input.text);}}]){try{Promise.resolve(document.modelContext.registerTool(tool,{signal:lifecycle.signal})).catch(()=>{});}catch{}}}
 

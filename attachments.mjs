@@ -74,6 +74,8 @@ export function createAttachmentStore({directory,records,persist,frameOrigins=[]
   catch(e){await handle.close().catch(()=>{});fs.rmSync(file,{force:true});throw e;}
   await handle.close();
   if(signal?.aborted){fs.rmSync(file,{force:true});throw abortError();}
+  const currentUsed=Object.values(records).reduce((sum,f)=>sum+f.size,0);
+  if(currentUsed+size>maxTotalSize){fs.rmSync(file,{force:true});throw Error('O armazenamento de anexos atingiu 2 GB.');}
   const record={id,name:filename,size,mime:fileType(filename,head),owner,createdAt:new Date().toISOString()};records[id]=record;
   try{persist();}catch(e){delete records[id];fs.rmSync(file,{force:true});throw e;}
   return publicFile(record);
