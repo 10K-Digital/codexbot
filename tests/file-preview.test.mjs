@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {markdownLinks,localFileTarget} from '../dist/file-links.mjs';
-import {previewMessageFile} from '../file-preview.mjs';
+import {previewMessageFile,createFilePreviewCache} from '../file-preview.mjs';
 test('markdown file destinations support spaces, parentheses, encoding and line references',()=>{
  const links=markdownLinks('Estado [sync_state.json](</workspace/Application Support/sync_state.json>). [Other](report(1).md) [Web](https://example.com)');
  assert.equal(links.length,3);assert.equal(links[0].target,'/workspace/Application Support/sync_state.json');assert.equal(links[1].target,'report(1).md');
@@ -24,4 +24,33 @@ test('preview renders referenced workspace text inertly, handles missing files a
  await fs.writeFile(path.join(workspace,'.env'),'SECRET');await assert.rejects(load('.env'),/não pode/);
  await fs.writeFile(path.join(workspace,'huge.txt'),Buffer.alloc(8*1024*1024+1));await assert.rejects(load('huge.txt'),/grande demais/);
  await fs.writeFile(path.join(workspace,'image.png'),Buffer.from([137,80,78,71,13,10,26,10]));assert.equal((await load('image.png')).mime,'image/png');
+});
+test('preview cache hits on unchanged file, invalidates on update, evicts LRU, and respects AbortSignal',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'preview-cache-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));const workspace=path.join(root,'agent');await fs.mkdir(workspace);
+ const cache=createFilePreviewCache({maxEntries:2,maxBytes:1024});
+ await fs.writeFile(path.join(workspace,'a.txt'),'alpha');
+ await fs.writeFile(path.join(workspace,'b.txt'),'beta');
+ await fs.writeFile(path.join(workspace,'c.txt'),'gamma');
+ const load=(target,signal)=>previewMessageFile({workspace,target,cache,signal,message:{text:`[f](<${target}>)`}});
+
+ const first=await load('a.txt');
+ assert.equal(first.text,'alpha');
+ assert.equal(first.cached,undefined);
+
+ const second=await load('a.txt');
+ assert.equal(second.text,'alpha');
+ assert.equal(second.cached,true);
+
+ await fs.writeFile(path.join(workspace,'a.txt'),'alpha-updated');
+ const updated=await load('a.txt');
+ assert.equal(updated.text,'alpha-updated');
+ assert.equal(updated.cached,undefined);
+
+ await load('b.txt');
+ await load('c.txt');
+ assert.equal(cache.stats().entries,2);
+
+ const ac=new AbortController();
+ ac.abort();
+ await assert.rejects(load('c.txt',ac.signal),err=>err.name==='AbortError');
 });
