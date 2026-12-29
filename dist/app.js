@@ -15,6 +15,7 @@ import {chatJobPresentation,renderChatJobState,attention,paintAvatar,createAgent
 import {t,locale,currentLanguage,storedPreference,detectLanguage,browserLanguages,translateStatic} from './i18n.mjs';
 import {setupPWA} from './pwa.js';
 import {connectionState} from './connection.mjs';
+import {createMessageQueue,isConversationBusy,renderMessageQueuePanel} from './message-queue.mjs';
 const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
 const passwordConnection=globalThis.CODEXBOT_CONFIG?.passwordConnection===true;
 const publicConnection=globalThis.CODEXBOT_CONFIG?.publicConnection===true;
@@ -33,6 +34,8 @@ async function openThread(m){const thread=await api('threads',{messageId:m.id});
 
 let network={phase:'connecting',failures:0,since:null},refreshPromise=null,sending=false,navKey='',panelKey='',menuOpen=false;
 const drafts=JSON.parse(localStorage.getItem('equipe-drafts')||'{}');
+const messageQueue=createMessageQueue({storage:localStorage});
+let editingQueueItemId=null;
 const seen=JSON.parse(localStorage.getItem('equipe-seen')||'{}');
 const presence=createAgentPresence();let timezoneSynced=false;
 const hash=new URLSearchParams(location.hash.slice(1));if(hash.has('device')){device=hash.get('device');if(/^[a-f0-9]{64}$/.test(device))localStorage.setItem('equipe-device',device);else device='';history.replaceState(null,'',location.pathname+location.search);}
@@ -78,7 +81,7 @@ function agent(){const b=branch();if(b){const a=state.agents.find(a=>a.id===b.ag
 function selectAgent(id){
  restoreSelection=null;
  drafts[selected]=$('#prompt').value;localStorage.setItem('equipe-drafts',JSON.stringify(drafts));
- selected=id;localStorage.setItem('equipe-selected',id);$('#prompt').value=drafts[id]||'';resizePrompt();renderFiles();
+ selected=id;localStorage.setItem('equipe-selected',id);editingQueueItemId=null;$('#prompt').value=drafts[id]||'';resizePrompt();renderFiles();
  lastRender='';panelKey='';setMenu(false);setTab(tabMemory.get(id));render();$('#messages').scrollTop=$('#messages').scrollHeight;
 }
 function addAttention(button,id,includeThreads=false){const {unread,approvals,tasks,total}=attention(state,id,seen,includeThreads);if(!total)return;const label=[unread?t('{count} respostas novas',{count:unread}):'',approvals+tasks?t('{count} pendências para você',{count:approvals+tasks}):''].filter(Boolean).join(' · ');const badge=el('span',{class:'unread-count'+(approvals+tasks?' needs-approval':''),'aria-label':label,title:label},total>99?'99+':String(total));button.append(badge);button.setAttribute('aria-label',(button.getAttribute('aria-label')||button.textContent)+' · '+label);}
@@ -110,7 +113,8 @@ function render(){
  const busy=state.jobs.find(j=>matches(j)&&['running','waiting','queued'].includes(j.status));
  $('#agent-subtitle').textContent=(a.description||'').replace(/\s+/g,' ').trim();$('#agent-subtitle').title=a.description||'';
  $('#composer').hidden=!selected||!!channel()&&!channel().members.length;$('#agent-info').disabled=!selected;$('#edit-profile').disabled=!selected;
- $('#send').disabled=!selected||sending||!connected||!state.connection?.ready||network.phase!=='connected';
+ $('#send').disabled=!selected||!connected||!state.connection?.ready||network.phase!=='connected'||(sending&&!busy&&!messageQueue.get(selected).items.length);
+ renderMessageQueue();
  $('#connection-label').textContent=network.phase==='reconnecting'?t('Reconectando'):connected?(state.connection?.ready?t('Mac conectado'):t('Iniciando Codex')):network.phase==='offline'?t('Sem conexão'):network.phase==='unauthorized'?t('Conectar'):device||remoteMode?t('Conectando'):t('Conectar Mac');
  $('#connection').setAttribute('aria-label',$('#connection-label').textContent+t(' — preferências'));
  $('#connection').classList.toggle('online',connected&&state.connection?.ready&&network.phase==='connected');$('#connection').classList.toggle('reconnecting',['connecting','reconnecting'].includes(network.phase));
@@ -201,14 +205,14 @@ async function refresh(){
  if(['offline','unauthorized'].includes(network.phase))connected=false;
  if(network.phase==='unauthorized')globalThis.CODEXBOT_BOOT?.ready();else if(network.phase==='offline'||navigator.onLine===false)globalThis.CODEXBOT_BOOT?.offline();
  connectionIssue=network.phase==='unauthorized'?t('A conexão precisa ser autorizada. Abra as preferências para reconectar.'):publicConnection?t('Não conseguimos alcançar o Mac pela conexão pública. Confira se ele está ligado e conectado à internet.'):remoteMode?t('Não conseguimos alcançar seu Mac. Confira se o Tailscale está ligado nos dois aparelhos. Suas conversas continuam salvas.'):t('O Mac ainda não respondeu. Estamos tentando reconectar; sua conversa e seu rascunho continuam salvos.');
- }finally{render();if(connected&&!document.hidden&&tab==='chat'&&!document.querySelector('dialog[open],.browser-fullscreen')&&$('#messages').scrollHeight-$('#messages').scrollTop-$('#messages').clientHeight<100){const latest=state.messages.filter(m=>(m.conversationId||m.agentId)===selected&&!m.streaming).at(-1);if(latest){seen[selected]=new Date().toISOString();localStorage.setItem('equipe-seen',JSON.stringify(seen));}if(latest)void pwa.read(selected,state.jobs.find(j=>j.id===latest.jobId)?.finishedAt||latest.createdAt);}nav();pwa.badge([...new Set([...state.messages.map(m=>m.conversationId||m.agentId),...state.jobs.map(j=>j.conversationId||j.agentId),...state.approvals.map(r=>r.conversationId||r.agentId)])].reduce((sum,id)=>sum+attention(state,id,seen).total,0));refreshPromise=null;}})();return refreshPromise;
+ }finally{render();if(connected)void drainAllMessageQueues();if(connected&&!document.hidden&&tab==='chat'&&!document.querySelector('dialog[open],.browser-fullscreen')&&$('#messages').scrollHeight-$('#messages').scrollTop-$('#messages').clientHeight<100){const latest=state.messages.filter(m=>(m.conversationId||m.agentId)===selected&&!m.streaming).at(-1);if(latest){seen[selected]=new Date().toISOString();localStorage.setItem('equipe-seen',JSON.stringify(seen));}if(latest)void pwa.read(selected,state.jobs.find(j=>j.id===latest.jobId)?.finishedAt||latest.createdAt);}nav();pwa.badge([...new Set([...state.messages.map(m=>m.conversationId||m.agentId),...state.jobs.map(j=>j.conversationId||j.agentId),...state.approvals.map(r=>r.conversationId||r.agentId)])].reduce((sum,id)=>sum+attention(state,id,seen).total,0));refreshPromise=null;}})();return refreshPromise;
 }
 async function send(agentId,text,files=[]){if(!connected||network.phase!=='connected')throw Error(t('Aguarde a conexão com o Mac.'));const result=await api('send',{...(agentId.startsWith('thread:')?{threadId:agentId}:agentId.startsWith('channel:')?{channelId:agentId.slice(8)}:{agentId}),text,attachments:files.map(f=>f.id)});await refresh();return result;}
 function saveDraft(){drafts[selected]=$('#prompt').value;localStorage.setItem('equipe-drafts',JSON.stringify(drafts));}
 function resizePrompt(){const p=$('#prompt');p.style.height='auto';p.style.height=Math.min(p.scrollHeight,matchMedia('(max-width:760px)').matches?150:200)+'px';}
 $('#prompt').value=drafts[selected]||'';
 $('#prompt').oninput=()=>{saveDraft();resizePrompt();mentionMenu();};
-$('#composer').onsubmit=async e=>{e.preventDefault();if(sending)return;const input=$('#prompt'),text=input.value.trim();const files=queuedFiles[selected]||[];if(!text&&!files.length)return;if(uploading){toast('Aguarde o envio dos anexos.');return;}const target=selected;sending=true;render();try{await send(target,text,files);queuedFiles[target]=[];renderFiles();drafts[target]='';localStorage.setItem('equipe-drafts',JSON.stringify(drafts));if(selected===target&&input.value.trim()===text){input.value='';resizePrompt();}$('#messages').scrollTop=$('#messages').scrollHeight;}catch(e){toast('Não confirmamos o envio. Confira a conversa antes de reenviar. Seu rascunho foi preservado.');}finally{sending=false;render();}};
+$('#composer').onsubmit=async e=>{e.preventDefault();const input=$('#prompt'),text=input.value.trim();const files=queuedFiles[selected]||[];if(!text&&!files.length)return;if(uploading){toast('Aguarde o envio dos anexos.');return;}const target=selected;const busy=isConversationBusy(state.jobs,target);const hasQueue=messageQueue.get(target).items.length>0;if(busy||hasQueue||sending){const queued=messageQueue.enqueue(target,{text,attachments:files});if(!queued)return;queuedFiles[target]=[];renderFiles();drafts[target]='';localStorage.setItem('equipe-drafts',JSON.stringify(drafts));if(selected===target&&input.value.trim()===text){input.value='';resizePrompt();}renderMessageQueue();if(!busy&&!sending&&!messageQueue.get(target).paused)void drainMessageQueue(target);return;}sending=true;render();try{await send(target,text,files);queuedFiles[target]=[];renderFiles();drafts[target]='';localStorage.setItem('equipe-drafts',JSON.stringify(drafts));if(selected===target&&input.value.trim()===text){input.value='';resizePrompt();}$('#messages').scrollTop=$('#messages').scrollHeight;}catch(e){toast('Não confirmamos o envio. Confira a conversa antes de reenviar. Seu rascunho foi preservado.');}finally{sending=false;render();}};
 $('#prompt').onkeydown=e=>{if(mentionKey(e))return;if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(pointer:fine)').matches){e.preventDefault();if(!$('#send').disabled)$('#composer').requestSubmit();}};
 if(document.modelContext?.registerTool){const lifecycle=new AbortController();addEventListener('pagehide',()=>lifecycle.abort(),{once:true});for(const tool of [{name:'list_team_agents',description:t('Lê os agentes e seu estado neste painel.'),inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true},execute:async()=>{await refresh();return {connected,pairingPresent:!!device,error:connectionIssue||null,agents:state.agents.map(a=>({id:a.id,name:a.name}))};}},{name:'send_agent_task',description:t('Envia uma tarefa para execução por um agente no Mac conectado. Usa os limites da assinatura.'),inputSchema:{type:'object',properties:{agentId:{type:'string'},text:{type:'string'}},required:['agentId','text'],additionalProperties:false},annotations:{readOnlyHint:false},execute:async input=>{if(!input||typeof input.text!=='string'||!input.text.trim()||!state.agents.some(a=>a.id===input.agentId))throw Error(t('Agente ou texto inválido.'));selectAgent(input.agentId);setTab('chat');return send(input.agentId,input.text);}}]){try{Promise.resolve(document.modelContext.registerTool(tool,{signal:lifecycle.signal})).catch(()=>{});}catch{}}}
 
@@ -269,7 +273,48 @@ function computerPanel(){const box=$('#computer');if(box.childElementCount)retur
 let restoredView={};try{restoredView=JSON.parse(sessionStorage.getItem('equipe-language-view')||'{}');sessionStorage.removeItem('equipe-language-view');}catch{}
 const queuedFiles=restoredView.files||{},fileBlobs=new Map();let uploading=0;
 const fileInput=el('input',{type:'file',multiple:'',hidden:''});
-const fileTray=el('div',{class:'attachment-tray'});$('#composer').prepend(fileTray);$('#composer').append(fileInput);
+const queuePanel=el('div',{id:'message-queue',class:'message-queue',hidden:''});
+const fileTray=el('div',{class:'attachment-tray'});$('#composer').prepend(queuePanel,fileTray);$('#composer').append(fileInput);
+function renderMessageQueue(){
+ const q=messageQueue.get(selected);
+ const busy=isConversationBusy(state.jobs,selected);
+ const willQueue=busy||q.items.length>0;
+ $('#send').setAttribute('aria-label',t(willQueue?'Adicionar à fila':'Enviar mensagem'));
+ $('#send').title=t(willQueue?'Adicionar à fila':'Enviar mensagem');
+ const hint=$('#composer-hint');
+ if(hint){
+  hint.textContent=busy?t('Assistente respondendo · Enter adiciona à fila'):q.paused?t('Fila pausada · Enter adiciona à fila'):t('Enter envia · Shift + Enter pula linha');
+ }
+ renderMessageQueuePanel(queuePanel,q,{
+  busy,
+  editingId:editingQueueItemId,
+  el,button,icon,t,
+  onEditStart:id=>{editingQueueItemId=id;renderMessageQueue();queuePanel.querySelector('.queue-item-editor')?.focus();},
+  onEditSave:(id,nextText)=>{if(messageQueue.edit(selected,id,{text:nextText})){editingQueueItemId=null;renderMessageQueue();}},
+  onEditCancel:()=>{editingQueueItemId=null;renderMessageQueue();},
+  onMove:(id,dir)=>{if(messageQueue.move(selected,id,dir))renderMessageQueue();},
+  onRemove:id=>{if(editingQueueItemId===id)editingQueueItemId=null;if(messageQueue.remove(selected,id))renderMessageQueue();},
+  onPause:()=>{messageQueue.pause(selected,'manual');renderMessageQueue();},
+  onResume:()=>{messageQueue.resume(selected);renderMessageQueue();void drainMessageQueue(selected);},
+  onClear:()=>{editingQueueItemId=null;messageQueue.clear(selected);renderMessageQueue();}
+ });
+}
+async function drainMessageQueue(conversationId){
+ const ready=connected&&!!state.connection?.ready&&network.phase==='connected';
+ const reconciled=messageQueue.reconcileWithJobs(conversationId,state.jobs);
+ if(reconciled.pausedNow&&conversationId===selected)renderMessageQueue();
+ if(!messageQueue.canDispatchNext(conversationId,{jobs:state.jobs,connected,ready}))return;
+ const outcome=await messageQueue.dispatchNext(conversationId,(id,text,files)=>send(id,text,files),{jobs:state.jobs,connected,ready});
+ renderMessageQueue();
+ if(outcome.failed&&conversationId===selected){
+  toast('Não foi possível enviar a próxima mensagem da fila. A fila foi pausada e sua mensagem foi preservada.');
+ }
+}
+async function drainAllMessageQueues(){
+ for(const id of messageQueue.conversationIds()){
+  await drainMessageQueue(id);
+ }
+}
 const attachButton=button('',()=>fileInput.click(),'icon-button attach-button');attachButton.append(icon('clip'));attachButton.setAttribute('aria-label',t('Anexar'));attachButton.title=t('Anexar');$('.composer-footer').prepend(attachButton);
 fileInput.onchange=()=>{void addFiles([...fileInput.files]);fileInput.value='';};
 function fileURL(f){return API+'/api/files/'+encodeURIComponent(f.id);}
