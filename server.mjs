@@ -10,6 +10,7 @@ import {createVoice} from './voice.mjs';
 import {ensureInstallation} from './configuration.mjs';
 import {validateCard,validateCardResponse,cardTool} from './smart-cards.mjs';
 import {translate,resolveLanguage} from './dist/i18n.mjs';
+import {paginateMessages} from './dist/chat-history.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -288,7 +289,7 @@ const server=http.createServer(async(req,res)=>{
    if(fileRoute&&['GET','HEAD'].includes(req.method))return attachments.serve(req,res,fileRoute[1]);
    if(req.method==='GET'&&url.pathname==='/api/state'){if(!remoteOK)res.setHeader('Set-Cookie',`equipe_files=${TOKEN}; HttpOnly; SameSite=Strict; Path=/api/files; Max-Age=3600`);return send(200,snapshot());}
    if(req.method==='POST'&&url.pathname==='/api/file-preview'){const b=await body(req),m=state.messages.find(m=>m.id===b.messageId);if(!m||!byAgent.has(m.agentId)||state.jobs.find(j=>j.id===m.jobId)?.a2a)throw Error('Mensagem não encontrada.');return send(200,await previewMessageFile({message:m,target:b.target,workspace:workspace({agentId:m.agentId,conversationId:m.conversationId})}));}
-   if(req.method==='GET'&&url.pathname==='/api/messages'){const id=url.searchParams.get('conversationId');if(!byAgent.has(id)&&!messageThreads.get(id)&&!state.channels.some(c=>'channel:'+c.id===id))throw Error('Conversa desconhecida.');let list=state.messages.filter(m=>(m.conversationId||m.agentId)===id&&!state.jobs.find(j=>j.id===m.jobId)?.a2a);const before=url.searchParams.get('before');if(before){const i=list.findIndex(m=>m.id===before);if(i<0)throw Error('Cursor inválido.');list=list.slice(0,i);}return send(200,{messages:list.slice(-50),hasMore:list.length>50});}
+   if(req.method==='GET'&&url.pathname==='/api/messages'){const id=url.searchParams.get('conversationId');if(!byAgent.has(id)&&!messageThreads.get(id)&&!state.channels.some(c=>'channel:'+c.id===id))throw Error('Conversa desconhecida.');const list=state.messages.filter(m=>(m.conversationId||m.agentId)===id&&!state.jobs.find(j=>j.id===m.jobId)?.a2a);const result=paginateMessages(list,{before:url.searchParams.get('before')||'',limit:url.searchParams.get('limit')||50,query:url.searchParams.get('q')||''});return send(200,result);}
    if(req.method==='GET'&&url.pathname==='/api/feedback')return send(200,feedback.publicState());
    if(req.method==='GET'&&url.pathname==='/api/feedback/suggestion')return send(200,feedback.detail(url.searchParams.get('id')));
    if(req.method==='GET'&&url.pathname==='/api/voice/status')return send(200,voice.status());

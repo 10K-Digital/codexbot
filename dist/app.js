@@ -15,6 +15,7 @@ import {chatJobPresentation,renderChatJobState,attention,paintAvatar,createAgent
 import {t,locale,currentLanguage,storedPreference,detectLanguage,browserLanguages,translateStatic} from './i18n.mjs';
 import {setupPWA} from './pwa.js';
 import {connectionState} from './connection.mjs';
+import {normalizeSearchText,filterNavigationItems,searchMessages,sliceVisibleMessages,createDraftStore,createHistoryRequestGuard,createHistoryPaginationState,DEFAULT_HISTORY_PAGE_SIZE} from './chat-history.mjs';
 const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
 const passwordConnection=globalThis.CODEXBOT_CONFIG?.passwordConnection===true;
 const publicConnection=globalThis.CODEXBOT_CONFIG?.publicConnection===true;
@@ -32,7 +33,11 @@ function conversationMessages(){return [...new Map([...(olderMessages[selected]|
 async function openThread(m){const thread=await api('threads',{messageId:m.id});await refresh();selectAgent(thread.id);setTab('chat');$('#prompt').focus();}
 
 let network={phase:'connecting',failures:0,since:null},refreshPromise=null,sending=false,navKey='',panelKey='',menuOpen=false;
-const drafts=JSON.parse(localStorage.getItem('equipe-drafts')||'{}');
+const draftStore=createDraftStore(localStorage);
+const historyGuard=createHistoryRequestGuard();
+const searchGuard=createHistoryRequestGuard();
+const historyPagination=createHistoryPaginationState();
+let chatSearchQuery='',chatSearchIndex=-1,chatSearchMatches=[],lastDraftConversation=selected;
 const seen=JSON.parse(localStorage.getItem('equipe-seen')||'{}');
 const presence=createAgentPresence();let timezoneSynced=false;
 const hash=new URLSearchParams(location.hash.slice(1));if(hash.has('device')){device=hash.get('device');if(/^[a-f0-9]{64}$/.test(device))localStorage.setItem('equipe-device',device);else device='';history.replaceState(null,'',location.pathname+location.search);}
@@ -77,36 +82,43 @@ function matches(item){return (item.conversationId||item.agentId)===selected;}
 function agent(){const b=branch();if(b){const a=state.agents.find(a=>a.id===b.agentId)||state.agents[0];return {...a,id:b.id,name:t('Thread')+' · '+a.name,description:b.title};}const c=channel();return c?{...c,id:'channel:'+c.id,skills:[],name:'# '+c.name}:state.agents.find(a=>a.id===selected)||state.agents[0]||{id:'',name:t('Crie seu primeiro agente'),description:t('Adicione um agente para começar uma conversa.'),skills:[]};}
 function selectAgent(id){
  restoreSelection=null;
- drafts[selected]=$('#prompt').value;localStorage.setItem('equipe-drafts',JSON.stringify(drafts));
- selected=id;localStorage.setItem('equipe-selected',id);$('#prompt').value=drafts[id]||'';resizePrompt();renderFiles();
+ const previous=selected;
+ if(previous!==id){historyGuard.invalidate(previous);searchGuard.invalidate(previous);}
+ const restored=draftStore.switchConversation(previous,id,$('#prompt').value);
+ selected=id;lastDraftConversation=id;localStorage.setItem('equipe-selected',id);$('#prompt').value=restored;resizePrompt();renderFiles();
+ chatSearchQuery='';chatSearchIndex=-1;chatSearchMatches=[];const searchInput=$('#chat-search');if(searchInput)searchInput.value='';updateChatSearchControls();
  lastRender='';panelKey='';setMenu(false);setTab(tabMemory.get(id));render();$('#messages').scrollTop=$('#messages').scrollHeight;
 }
 function addAttention(button,id,includeThreads=false){const {unread,approvals,tasks,total}=attention(state,id,seen,includeThreads);if(!total)return;const label=[unread?t('{count} respostas novas',{count:unread}):'',approvals+tasks?t('{count} pendências para você',{count:approvals+tasks}):''].filter(Boolean).join(' · ');const badge=el('span',{class:'unread-count'+(approvals+tasks?' needs-approval':''),'aria-label':label,title:label},total>99?'99+':String(total));button.append(badge);button.setAttribute('aria-label',(button.getAttribute('aria-label')||button.textContent)+' · '+label);}
 function nav(){
- const query=$('#agent-search').value.trim().toLocaleLowerCase(locale());
+ const rawQuery=$('#agent-search').value;
+ const query=normalizeSearchText(rawQuery);
  const key=JSON.stringify([selected,query,state.agents,state.channels,state.messageThreads,state.jobs.map(j=>[j.id,j.agentId,j.status]),state.messages.map(m=>[m.agentId,m.conversationId,m.id,m.streaming,m.superseded,!!m.card?.response]),state.approvals,seen]);if(key===navKey)return;navKey=key;
- const wrap=$('#agents');const scroll=wrap.scrollTop,next=[],existing=new Map([...wrap.querySelectorAll('[data-agent-id]')].map(b=>[b.dataset.agentId,b]));let count=0;
- for(const [i,a]of state.agents.entries()){
-  if(!a.name.toLocaleLowerCase(locale()).includes(query))continue;count++;
+ const filtered=filterNavigationItems({agents:state.agents,channels:state.channels||[],threads:state.messageThreads||[],query:rawQuery});
+ const wrap=$('#agents');const scroll=wrap.scrollTop,next=[],existing=new Map([...wrap.querySelectorAll('[data-agent-id]')].map(b=>[b.dataset.agentId,b]));
+ const agentIndex=new Map(state.agents.map((a,i)=>[a.id,i]));
+ for(const a of filtered.agents){
+  const i=agentIndex.get(a.id)||0;
   const b=existing.get(a.id)||button('',()=>selectAgent(a.id));b.dataset.agentId=a.id;b.className='agent-button'+(a.id===selected?' active':'');b.removeAttribute('aria-current');for(const mark of b.querySelectorAll('.unread-count,.agent-status'))mark.remove();b.title=a.name;b.setAttribute('aria-label',a.name);if(a.id===selected)b.setAttribute('aria-current','page');
   b.style.setProperty('--agent-color',['#547258','#8a6c4f','#647f94','#887499'][i%4]);
   let portrait=b.querySelector('.avatar');if(!portrait){portrait=el('span',{class:'avatar'});b.append(portrait,el('span',{class:'agent-name'}));}b.querySelector('.agent-name').textContent=a.name;paintPresence(portrait,a.id,presence);
   const busy=state.jobs.some(j=>j.agentId===a.id&&['queued','running','waiting'].includes(j.status));
   addAttention(b,a.id,true);if(!attention(state,a.id,seen,true).total&&busy)b.append(el('span',{class:'agent-status','aria-label':t('Tarefa em andamento')}));next.push(b);
  }
- for(const c of state.channels||[]){if(query&&!c.name.toLowerCase().includes(query))continue;const b=button('# '+c.name,()=>selectAgent('channel:'+c.id),'agent-button'+(selected==='channel:'+c.id?' active':''));addAttention(b,'channel:'+c.id);next.push(b);}
- const threads=(state.messageThreads||[]).filter(thread=>!query||thread.title.toLowerCase().includes(query)||(state.agents.find(a=>a.id===thread.agentId)?.name||'').toLowerCase().includes(query));
+ for(const c of filtered.channels){const b=button('# '+c.name,()=>selectAgent('channel:'+c.id),'agent-button'+(selected==='channel:'+c.id?' active':''));addAttention(b,'channel:'+c.id);next.push(b);}
+ const threads=filtered.threads;
  if(threads.length)next.push(el('h3',{class:'thread-nav-heading'},t('Threads · conversas separadas')));
  for(const thread of threads){const owner=state.agents.find(a=>a.id===thread.agentId)?.name||t('Agente');const b=button('',()=>selectAgent(thread.id),'agent-button thread-nav'+(selected===thread.id?' active':''));const labels=el('span',{class:'thread-nav-labels'});labels.append(el('small',{},owner),el('span',{class:'agent-name'},thread.title||t('Thread')));b.append(icon('reply'),labels);b.title=thread.title;b.setAttribute('aria-label',t('Thread de {name}: {title}',{name:owner,title:thread.title}));if(selected===thread.id)b.setAttribute('aria-current','page');addAttention(b,thread.id);next.push(b);}
  $('#team-count').textContent=state.agents.length;
- if(!count)next.push(el('p',{class:'empty'},t(state.agents.length?'Nenhum agente com esse nome.':'Nenhum agente ainda.')));let cursor=wrap.firstChild;for(const node of next){if(node!==cursor)wrap.insertBefore(node,cursor);cursor=node.nextSibling;}while(cursor){const old=cursor;cursor=cursor.nextSibling;old.remove();}wrap.scrollTop=scroll;
+ const statusNode=$('#agent-search-status');if(statusNode)statusNode.textContent=query?(filtered.totalMatches?t('{count} resultados',{count:filtered.totalMatches}):t('Nenhum resultado para a busca.')):'';
+ if(!filtered.totalMatches)next.push(el('p',{class:'empty'},t(state.agents.length?'Nenhum agente com esse nome.':'Nenhum agente ainda.')));let cursor=wrap.firstChild;for(const node of next){if(node!==cursor)wrap.insertBefore(node,cursor);cursor=node.nextSibling;}while(cursor){const old=cursor;cursor=cursor.nextSibling;old.remove();}wrap.scrollTop=scroll;
 }
 function setTab(next){if(!tabMemory.set(selected,next))return;tab=next;all('[data-tab]').forEach(b=>{b.setAttribute('aria-selected',String(b.dataset.tab===tab));b.tabIndex=b.dataset.tab===tab?0:-1;});for(const name of ['chat','skills','routines','activity','computer'])$('#'+name).hidden=name!==tab;lastRender='';panelKey='';renderPanel();}
 const computerTab=el('button',{id:'tab-computer','aria-controls':'computer',role:'tab','data-tab':'computer','aria-selected':'false',tabindex:'-1'},t('Navegador'));$('.tabs').append(computerTab);const computer=el('section',{id:'computer','aria-labelledby':'tab-computer',class:'panel scroll-panel',hidden:'',role:'tabpanel'});$('#main').append(computer);
 all('[data-tab]').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
 function render(){
  const brand=document.querySelector('.brand-mark'),brandSource=network.phase==='connected'?'/icon-192.png':'/mascot.svg';if(brand.getAttribute('src')!==brandSource)brand.src=brandSource;
- nav();const a=agent();selected=a.id;$('#edit-profile').setAttribute('aria-label',t(channel()?'Editar canal':'Editar agente'));$('#edit-profile').title=t(channel()?'Editar canal':'Editar agente');$('#title').textContent=a.name;$('#profile-name').textContent=a.name;paintPresence($('#profile-avatar'),branch()?.agentId||a.id,presence);paintPresence($('#header-avatar'),branch()?.agentId||a.id,presence);$('#description').textContent=a.description;$('#prompt').placeholder=branch()?t('Responder nesta thread…'):t('Mensagem para {name}',{name:a.name});$('#prompt').setAttribute('aria-label',branch()?t('Responder nesta thread…'):t('Mensagem para {name}',{name:a.name}));renderThreadContext();
+ nav();const a=agent();selected=a.id;if(selected!==lastDraftConversation){$('#prompt').value=draftStore.get(selected);resizePrompt();lastDraftConversation=selected;}$('#edit-profile').setAttribute('aria-label',t(channel()?'Editar canal':'Editar agente'));$('#edit-profile').title=t(channel()?'Editar canal':'Editar agente');$('#title').textContent=a.name;$('#profile-name').textContent=a.name;paintPresence($('#profile-avatar'),branch()?.agentId||a.id,presence);paintPresence($('#header-avatar'),branch()?.agentId||a.id,presence);$('#description').textContent=a.description;$('#prompt').placeholder=branch()?t('Responder nesta thread…'):t('Mensagem para {name}',{name:a.name});$('#prompt').setAttribute('aria-label',branch()?t('Responder nesta thread…'):t('Mensagem para {name}',{name:a.name}));renderThreadContext();
  const busy=state.jobs.find(j=>matches(j)&&['running','waiting','queued'].includes(j.status));
  $('#agent-subtitle').textContent=(a.description||'').replace(/\s+/g,' ').trim();$('#agent-subtitle').title=a.description||'';
  $('#composer').hidden=!selected||!!channel()&&!channel().members.length;$('#agent-info').disabled=!selected;$('#edit-profile').disabled=!selected;
@@ -171,7 +183,92 @@ function renderThreadContext(){
  bar.append(back,el('strong',{},t('Thread com {name}',{name:owner})),origin);
  $('#thread-compose-label').textContent=t('Sua resposta será enviada apenas nesta thread');
 }
-function chat(){const view=chatJobPresentation(state.jobs,selected,state.connection);const list=conversationMessages().filter(m=>!m.superseded&&matches(m)&&!(m.role==='system'&&m.text.startsWith('Não foi possível executar:'))),key=JSON.stringify([selected,connected,view,list,state.messageThreads,state.channels,state.feedback?.ratings,state.approvals,state.jobs.filter(j=>matches(j))]);if(key===lastRender)return;lastRender=key;const box=$('#messages'),bottom=box.scrollHeight-box.scrollTop-box.clientHeight<100,old=box.scrollTop;const next=[],existing=new Map([...box.querySelectorAll('article[data-message-id]')].map(n=>[n.dataset.messageId,n]));const b=branch();if(selected)next.push(button(t('Carregar mensagens anteriores'),async()=>{const r=await api('messages?conversationId='+encodeURIComponent(selected)+(list.length?'&before='+encodeURIComponent(list[0].id):''));olderMessages[selected]=[...r.messages,...(olderMessages[selected]||[])];lastRender='';chat();if(!r.messages.length)toast('Não há mensagens anteriores.');},'text-link history-load'));if(!list.length&&!b)next.push(welcome());for(const m of list){const signature=JSON.stringify([m.text,m.streaming,m.attachments,m.card,state.feedback?.ratings?.[m.id],state.messageThreads?.filter(t=>t.rootMessageId===m.id)]);const previous=existing.get(m.id);if(previous?.dataset.signature===signature){next.push(previous);continue;}const row=el('article',{class:'message '+m.role+(b?' thread-message':'')+(m.streaming?' streaming':'')}),content=el('div',{class:'message-content'}),name=m.role==='user'?t('Você'):m.role==='system'?(m.from||'Codexbot'):m.role==='agent'?m.from:(state.agents.find(a=>a.id===m.agentId)?.name||agent().name);const portrait=el('div',{class:'avatar '+(m.role==='user'?'self':'')},initials(name));if(m.role!=='user')paintAvatar(portrait,m.agentId||name,m.streaming===true);row.append(portrait);const meta=el('div',{class:'message-meta'});meta.append(el('span',{},name),el('time',{datetime:m.createdAt},new Date(m.createdAt).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'})));content.append(meta,richText(m.text,m.id));if(m.card)content.append(renderCard(m.card,{el,button,richText,submit:async data=>{await api('card-response',data);await refresh();}}));if(m.attachments?.length)content.append(attachmentPreview(m.attachments));if(m.role==='assistant'&&!m.streaming&&m.text){const actions=el('div',{class:'message-actions'});actions.append(iconButton('Copiar resposta','copy',async()=>{await navigator.clipboard.writeText(m.text);toast('Resposta copiada.');}),...feedbackUI.actions(m));content.append(actions);}if(!m.streaming&&['user','assistant','agent'].includes(m.role)){const replies=(state.messageThreads||[]).find(t=>t.rootMessageId===m.id);const actions=content.querySelector('.message-actions')||el('div',{class:'message-actions'});actions.append(iconButton('Responder em thread','reply',()=>openThread(m)));if(replies){row.classList.add('has-thread');const link=button(t('Abrir conversa em thread'),()=>{selectAgent(replies.id);setTab('chat');},'thread-link');link.prepend(icon('reply'));content.append(link);}content.append(actions);}row.append(content);row.dataset.messageId=m.id;row.dataset.signature=signature;next.push(row);}
+function updateChatSearchControls(){
+ const status=$('#chat-search-status'),prev=$('#chat-search-prev'),next=$('#chat-search-next'),clear=$('#chat-search-clear');
+ if(!status||!prev||!next||!clear)return;
+ const hasQuery=Boolean(normalizeSearchText(chatSearchQuery));
+ clear.hidden=!hasQuery;
+ const count=chatSearchMatches.length;
+ prev.disabled=!hasQuery||count===0;
+ next.disabled=!hasQuery||count===0;
+ if(!hasQuery){status.textContent='';return;}
+ status.textContent=count?t('{current} de {total}',{current:chatSearchIndex+1,total:count}):t('Nenhuma mensagem encontrada');
+}
+function scrollToActiveSearchMatch(){
+ if(chatSearchIndex<0||!chatSearchMatches.length)return;
+ const activeId=chatSearchMatches[chatSearchIndex];
+ const node=$('#messages')?.querySelector(`article[data-message-id="${CSS.escape(activeId)}"]`);
+ if(node)node.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'instant':'smooth'});
+}
+function recomputeChatSearch({preserveActive=true,scroll=false}={}){
+ const prevId=preserveActive&&chatSearchIndex>=0?chatSearchMatches[chatSearchIndex]:null;
+ const list=conversationMessages().filter(m=>!m.superseded&&matches(m)&&!(m.role==='system'&&m.text.startsWith('Não foi possível executar:')));
+ const result=searchMessages(list,chatSearchQuery);
+ chatSearchMatches=result.matches;
+ if(!chatSearchMatches.length){chatSearchIndex=-1;}
+ else if(prevId&&chatSearchMatches.includes(prevId)){chatSearchIndex=chatSearchMatches.indexOf(prevId);}
+ else{chatSearchIndex=chatSearchMatches.length-1;}
+ updateChatSearchControls();
+ lastRender='';
+ chat();
+ if(scroll)scrollToActiveSearchMatch();
+}
+function stepChatSearch(delta){
+ if(!chatSearchMatches.length)return;
+ chatSearchIndex=(chatSearchIndex+delta+chatSearchMatches.length)%chatSearchMatches.length;
+ updateChatSearchControls();
+ lastRender='';
+ chat();
+ scrollToActiveSearchMatch();
+}
+async function loadOlderMessages(){
+ const targetId=selected;
+ if(!targetId)return;
+ const list=conversationMessages().filter(m=>!m.superseded&&matches(m)&&!(m.role==='system'&&m.text.startsWith('Não foi possível executar:')));
+ const pageState=historyPagination.get(targetId);
+ const visible=sliceVisibleMessages(list,{limit:pageState.visibleLimit,focusedMessageId:chatSearchIndex>=0?chatSearchMatches[chatSearchIndex]:null});
+ const box=$('#messages'),oldScroll=box.scrollTop,oldHeight=box.scrollHeight;
+ if(visible.hiddenCount>0){
+  historyPagination.expandVisible(targetId,DEFAULT_HISTORY_PAGE_SIZE);
+  lastRender='';chat();
+  box.scrollTop=oldScroll+(box.scrollHeight-oldHeight);
+  return;
+ }
+ if(!historyPagination.startLoad(targetId))return;
+ const token=historyGuard.begin(targetId);
+ lastRender='';chat();
+ try{
+  const r=await api('messages?conversationId='+encodeURIComponent(targetId)+'&limit='+DEFAULT_HISTORY_PAGE_SIZE+(list.length?'&before='+encodeURIComponent(list[0].id):''));
+  if(!historyGuard.isCurrent(targetId,token))return;
+  olderMessages[targetId]=[...(r.messages||[]),...(olderMessages[targetId]||[])];
+  historyPagination.finishLoad(targetId,{receivedCount:r.messages?.length||0,hasMore:Boolean(r.hasMore)});
+  if(selected===targetId){
+   const beforeHeight=box.scrollHeight,beforeTop=box.scrollTop;
+   lastRender='';chat();
+   box.scrollTop=beforeTop+(box.scrollHeight-beforeHeight);
+   if(!r.messages?.length)toast('Não há mensagens anteriores.');
+  }
+ }catch(e){
+  if(!historyGuard.isCurrent(targetId,token))return;
+  historyPagination.failLoad(targetId,e?.message||'');
+  if(selected===targetId){lastRender='';chat();toast(e?.message||'Não foi possível carregar mensagens anteriores.');}
+ }
+}
+async function runServerHistorySearch(query){
+ const targetId=selected;
+ const normalized=normalizeSearchText(query);
+ if(!targetId||!normalized||!connected)return;
+ const token=searchGuard.begin(targetId);
+ try{
+  const r=await api('messages?conversationId='+encodeURIComponent(targetId)+'&q='+encodeURIComponent(query)+'&limit='+DEFAULT_HISTORY_PAGE_SIZE);
+  if(!searchGuard.isCurrent(targetId,token)||selected!==targetId)return;
+  if(r.messages?.length){
+   olderMessages[targetId]=[...r.messages,...(olderMessages[targetId]||[])];
+   recomputeChatSearch({preserveActive:true,scroll:chatSearchIndex<0});
+  }
+ }catch{}
+}
+function chat(){const view=chatJobPresentation(state.jobs,selected,state.connection);const fullList=conversationMessages().filter(m=>!m.superseded&&matches(m)&&!(m.role==='system'&&m.text.startsWith('Não foi possível executar:')));const pageState=historyPagination.get(selected);const activeMatchId=chatSearchIndex>=0?chatSearchMatches[chatSearchIndex]:null;const matchSet=new Set(chatSearchMatches);const visible=sliceVisibleMessages(fullList,{limit:pageState.visibleLimit,focusedMessageId:activeMatchId});const list=visible.messages;const key=JSON.stringify([selected,connected,view,list,pageState,activeMatchId,chatSearchMatches,state.messageThreads,state.channels,state.feedback?.ratings,state.approvals,state.jobs.filter(j=>matches(j))]);if(key===lastRender)return;lastRender=key;const box=$('#messages'),bottom=box.scrollHeight-box.scrollTop-box.clientHeight<100,old=box.scrollTop;const next=[],existing=new Map([...box.querySelectorAll('article[data-message-id]')].map(n=>[n.dataset.messageId,n]));const b=branch();if(selected&&(pageState.hasMore||visible.hiddenCount>0)){const loadBtn=button(t(pageState.loading?'Carregando mensagens anteriores…':'Carregar mensagens anteriores'),loadOlderMessages,'text-link history-load');loadBtn.disabled=pageState.loading;loadBtn.setAttribute('aria-busy',String(pageState.loading));next.push(loadBtn);}if(!list.length&&!b)next.push(welcome());for(const m of list){const isMatch=matchSet.has(m.id),isActiveMatch=activeMatchId===m.id;const signature=JSON.stringify([m.text,m.streaming,m.attachments,m.card,isMatch,isActiveMatch,state.feedback?.ratings?.[m.id],state.messageThreads?.filter(t=>t.rootMessageId===m.id)]);const previous=existing.get(m.id);if(previous?.dataset.signature===signature){next.push(previous);continue;}const row=el('article',{class:'message '+m.role+(b?' thread-message':'')+(m.streaming?' streaming':'')+(isMatch?' search-match':'')+(isActiveMatch?' search-match-active':'')}),content=el('div',{class:'message-content'}),name=m.role==='user'?t('Você'):m.role==='system'?(m.from||'Codexbot'):m.role==='agent'?m.from:(state.agents.find(a=>a.id===m.agentId)?.name||agent().name);if(isActiveMatch)row.setAttribute('aria-current','true');const portrait=el('div',{class:'avatar '+(m.role==='user'?'self':'')},initials(name));if(m.role!=='user')paintAvatar(portrait,m.agentId||name,m.streaming===true);row.append(portrait);const meta=el('div',{class:'message-meta'});meta.append(el('span',{},name),el('time',{datetime:m.createdAt},new Date(m.createdAt).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'})));content.append(meta,richText(m.text,m.id));if(m.card)content.append(renderCard(m.card,{el,button,richText,submit:async data=>{await api('card-response',data);await refresh();}}));if(m.attachments?.length)content.append(attachmentPreview(m.attachments));if(m.role==='assistant'&&!m.streaming&&m.text){const actions=el('div',{class:'message-actions'});actions.append(iconButton('Copiar resposta','copy',async()=>{await navigator.clipboard.writeText(m.text);toast('Resposta copiada.');}),...feedbackUI.actions(m));content.append(actions);}if(!m.streaming&&['user','assistant','agent'].includes(m.role)){const replies=(state.messageThreads||[]).find(t=>t.rootMessageId===m.id);const actions=content.querySelector('.message-actions')||el('div',{class:'message-actions'});actions.append(iconButton('Responder em thread','reply',()=>openThread(m)));if(replies){row.classList.add('has-thread');const link=button(t('Abrir conversa em thread'),()=>{selectAgent(replies.id);setTab('chat');},'thread-link');link.prepend(icon('reply'));content.append(link);}content.append(actions);}row.append(content);row.dataset.messageId=m.id;row.dataset.signature=signature;next.push(row);}
  if(view){const signature=JSON.stringify(view);let row=box.querySelector('[data-chat-state]');if(row?.dataset.signature!==signature){row=renderChatJobState(view,{el,button,t,paintAvatar,compose:()=>$('#prompt').focus(),recover:id=>recoverConversation('agent',id),review:id=>{selectAgent(id);setTab('chat');}});row.dataset.chatState='';row.dataset.signature=signature;}next.push(row);}
  next.forEach((node,i)=>{if(box.children[i]!==node)box.insertBefore(node,box.children[i]||null);});while(box.children.length>next.length)box.lastElementChild.remove();box.scrollTop=bottom?box.scrollHeight:old;renderApprovals();}
 let approvalsKey='';
@@ -204,11 +301,11 @@ async function refresh(){
  }finally{render();if(connected&&!document.hidden&&tab==='chat'&&!document.querySelector('dialog[open],.browser-fullscreen')&&$('#messages').scrollHeight-$('#messages').scrollTop-$('#messages').clientHeight<100){const latest=state.messages.filter(m=>(m.conversationId||m.agentId)===selected&&!m.streaming).at(-1);if(latest){seen[selected]=new Date().toISOString();localStorage.setItem('equipe-seen',JSON.stringify(seen));}if(latest)void pwa.read(selected,state.jobs.find(j=>j.id===latest.jobId)?.finishedAt||latest.createdAt);}nav();pwa.badge([...new Set([...state.messages.map(m=>m.conversationId||m.agentId),...state.jobs.map(j=>j.conversationId||j.agentId),...state.approvals.map(r=>r.conversationId||r.agentId)])].reduce((sum,id)=>sum+attention(state,id,seen).total,0));refreshPromise=null;}})();return refreshPromise;
 }
 async function send(agentId,text,files=[]){if(!connected||network.phase!=='connected')throw Error(t('Aguarde a conexão com o Mac.'));const result=await api('send',{...(agentId.startsWith('thread:')?{threadId:agentId}:agentId.startsWith('channel:')?{channelId:agentId.slice(8)}:{agentId}),text,attachments:files.map(f=>f.id)});await refresh();return result;}
-function saveDraft(){drafts[selected]=$('#prompt').value;localStorage.setItem('equipe-drafts',JSON.stringify(drafts));}
+function saveDraft(){draftStore.set(selected,$('#prompt').value);}
 function resizePrompt(){const p=$('#prompt');p.style.height='auto';p.style.height=Math.min(p.scrollHeight,matchMedia('(max-width:760px)').matches?150:200)+'px';}
-$('#prompt').value=drafts[selected]||'';
+$('#prompt').value=draftStore.get(selected);
 $('#prompt').oninput=()=>{saveDraft();resizePrompt();mentionMenu();};
-$('#composer').onsubmit=async e=>{e.preventDefault();if(sending)return;const input=$('#prompt'),text=input.value.trim();const files=queuedFiles[selected]||[];if(!text&&!files.length)return;if(uploading){toast('Aguarde o envio dos anexos.');return;}const target=selected;sending=true;render();try{await send(target,text,files);queuedFiles[target]=[];renderFiles();drafts[target]='';localStorage.setItem('equipe-drafts',JSON.stringify(drafts));if(selected===target&&input.value.trim()===text){input.value='';resizePrompt();}$('#messages').scrollTop=$('#messages').scrollHeight;}catch(e){toast('Não confirmamos o envio. Confira a conversa antes de reenviar. Seu rascunho foi preservado.');}finally{sending=false;render();}};
+$('#composer').onsubmit=async e=>{e.preventDefault();if(sending)return;const input=$('#prompt'),text=input.value.trim();const files=queuedFiles[selected]||[];if(!text&&!files.length)return;if(uploading){toast('Aguarde o envio dos anexos.');return;}const target=selected;sending=true;render();try{await send(target,text,files);queuedFiles[target]=[];renderFiles();draftStore.clear(target);if(selected===target&&input.value.trim()===text){input.value='';resizePrompt();}$('#messages').scrollTop=$('#messages').scrollHeight;}catch(e){toast('Não confirmamos o envio. Confira a conversa antes de reenviar. Seu rascunho foi preservado.');}finally{sending=false;render();}};
 $('#prompt').onkeydown=e=>{if(mentionKey(e))return;if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(pointer:fine)').matches){e.preventDefault();if(!$('#send').disabled)$('#composer').requestSubmit();}};
 if(document.modelContext?.registerTool){const lifecycle=new AbortController();addEventListener('pagehide',()=>lifecycle.abort(),{once:true});for(const tool of [{name:'list_team_agents',description:t('Lê os agentes e seu estado neste painel.'),inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true},execute:async()=>{await refresh();return {connected,pairingPresent:!!device,error:connectionIssue||null,agents:state.agents.map(a=>({id:a.id,name:a.name}))};}},{name:'send_agent_task',description:t('Envia uma tarefa para execução por um agente no Mac conectado. Usa os limites da assinatura.'),inputSchema:{type:'object',properties:{agentId:{type:'string'},text:{type:'string'}},required:['agentId','text'],additionalProperties:false},annotations:{readOnlyHint:false},execute:async input=>{if(!input||typeof input.text!=='string'||!input.text.trim()||!state.agents.some(a=>a.id===input.agentId))throw Error(t('Agente ou texto inválido.'));selectAgent(input.agentId);setTab('chat');return send(input.agentId,input.text);}}]){try{Promise.resolve(document.modelContext.registerTool(tool,{signal:lifecycle.signal})).catch(()=>{});}catch{}}}
 
@@ -222,6 +319,13 @@ $('#theme-toggle').onclick=()=>applyTheme(document.documentElement.dataset.theme
 function setMenu(open){menuOpen=open&&matchMedia('(max-width:760px)').matches;$('#sidebar').classList.toggle('open',menuOpen);$('#menu-backdrop').hidden=!menuOpen;$('#open-menu').setAttribute('aria-expanded',String(menuOpen));$('#main').inert=menuOpen;$('#sidebar').inert=matchMedia('(max-width:760px)').matches&&!menuOpen;if(menuOpen){$('#sidebar').setAttribute('role','dialog');$('#sidebar').setAttribute('aria-modal','true');$('#agent-search').focus();}else{$('#sidebar').removeAttribute('role');$('#sidebar').removeAttribute('aria-modal');}}
 $('#open-menu').onclick=()=>setMenu(true);$('#close-menu').onclick=$('#menu-backdrop').onclick=()=>{setMenu(false);$('#open-menu').focus();};
 $('#agent-search').oninput=nav;
+if($('#chat-search')){
+ $('#chat-search').oninput=e=>{chatSearchQuery=e.target.value;recomputeChatSearch({preserveActive:false,scroll:true});if(normalizeSearchText(chatSearchQuery))void runServerHistorySearch(chatSearchQuery);};
+ $('#chat-search').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();stepChatSearch(e.shiftKey?-1:1);}else if(e.key==='Escape'){e.preventDefault();chatSearchQuery='';chatSearchIndex=-1;chatSearchMatches=[];e.target.value='';updateChatSearchControls();lastRender='';chat();}};
+ $('#chat-search-prev').onclick=()=>stepChatSearch(-1);
+ $('#chat-search-next').onclick=()=>stepChatSearch(1);
+ $('#chat-search-clear').onclick=()=>{chatSearchQuery='';chatSearchIndex=-1;chatSearchMatches=[];$('#chat-search').value='';updateChatSearchControls();lastRender='';chat();$('#chat-search').focus();};
+}
 $('#agent-info').onclick=()=>{const box=el('div');box.append(el('p',{},agent().description),button(channel()?t('Editar canal'):t('Editar agente'),()=>channel()?editChannel(channel()):editAgent(state.agents.find(a=>a.id===(branch()?.agentId||selected)))));if(!channel())box.append(button(t('Destravar agente'),()=>recoverConversation('agent',branch()?.agentId||selected)),button(t('Excluir agente'),()=>confirmDelete('agent',state.agents.find(a=>a.id===(branch()?.agentId||selected))),'danger'));openDialog(agent().name,box);};
 document.addEventListener('keydown',e=>{
  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(matchMedia('(max-width:760px)').matches)setMenu(true);$('#agent-search').focus();}
@@ -314,6 +418,6 @@ const avatarObserver=new IntersectionObserver(entries=>{for(const e of entries)e
 
 if(globalThis.CODEXBOT_CONFIG?.displayName){$('#owner-name').textContent=globalThis.CODEXBOT_CONFIG.displayName;$('#owner-avatar').textContent=initials(globalThis.CODEXBOT_CONFIG.displayName);}
 
-setupVoice({api,el,button,openDialog,toast,target:()=>selected,accept:(id,text)=>{const previous=(id===selected?$('#prompt').value:drafts[id])||'';drafts[id]=previous+(previous?'\n':'')+text;localStorage.setItem('equipe-drafts',JSON.stringify(drafts));if(id===selected){$('#prompt').value=drafts[id];$('#prompt').dispatchEvent(new Event('input'));}},upload:async(blob,lang)=>{const r=await fetch(API+'/api/voice/transcribe?lang='+encodeURIComponent(lang),{method:'POST',headers:device&&!remoteMode?{Authorization:'Bearer '+device}:{},body:blob,credentials:bridgeCredentials,signal:AbortSignal.timeout(190000)});const result=await r.json();if(!r.ok)throw Error(result.error);return result;}});
+setupVoice({api,el,button,openDialog,toast,target:()=>selected,accept:(id,text)=>{const previous=(id===selected?$('#prompt').value:draftStore.get(id))||'';const nextDraft=previous+(previous?'\n':'')+text;draftStore.set(id,nextDraft);if(id===selected){$('#prompt').value=nextDraft;$('#prompt').dispatchEvent(new Event('input'));}},upload:async(blob,lang)=>{const r=await fetch(API+'/api/voice/transcribe?lang='+encodeURIComponent(lang),{method:'POST',headers:device&&!remoteMode?{Authorization:'Bearer '+device}:{},body:blob,credentials:bridgeCredentials,signal:AbortSignal.timeout(190000)});const result=await r.json();if(!r.ok)throw Error(result.error);return result;}});
 
 if(local&&new URLSearchParams(location.search).get('setup')==='public')connectionDialog();
