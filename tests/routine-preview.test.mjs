@@ -355,12 +355,24 @@ test('previewChange normalizes persisted cron and dispatchedAt on reschedule and
  assert.ok(res.diff.shifted[0].toAt);
  assert.equal(res.truncated,false);
 
+ // Unchanged dispatched once routine preserves dispatchedAt (no spurious upcoming run)
+ const unchangedOnce=service.previewChange({
+  ...state.routines[1]
+ },{from:BASE_TIME,hours:48});
+ assert.equal(unchangedOnce.upcomingRuns.length,0);
+
  // Rescheduling a previously dispatched once routine should preview the new run
  const onceRes=service.previewChange({
   ...state.routines[1],
   schedule:{kind:'once',at:'2026-06-15T15:00:00.000Z'}
  },{from:BASE_TIME,hours:48});
  assert.equal(onceRes.upcomingRuns.length,1);
+
+ // Outage exceeding 31 days is rejected even with explicit outageEnd
+ assert.throws(()=>service.previewOutage({
+  outageStart:'2026-06-01T00:00:00Z',
+  outageEnd:'2026-08-15T00:00:00Z'
+ }),/31 dias/);
 });
 
 test('UI integration: createRoutinePreviewPanel and attachRoutineEditorPreview render runs, conflicts, outage, and diffs',async()=>{

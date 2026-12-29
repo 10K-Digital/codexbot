@@ -328,6 +328,9 @@ export function createRoutinePreviewPanel({
     agentId:scopeSelect.value==='agent'?agentId:null
    });
    body.replaceChildren();
+   if(report.summary?.truncated){
+    body.append(el('p',{class:'muted'},t('Prévia truncada pelo limite máximo de eventos; conflitos posteriores podem não aparecer.')));
+   }
    renderValidationCards(body,report.validation,{el,t});
    renderUpcomingRuns(body,report.upcomingRuns,report.displayTimezone||displayTz,{el,t});
    renderOverlaps(body,report.overlaps,{el,t});
@@ -470,13 +473,14 @@ export function attachRoutineEditorPreview(editorEl,{
   if(!report.offlineFallback){
    renderDiff(output,report.diff,{el,t});
    renderUpcomingRuns(output,report.upcomingRuns,report.displayTimezone||displayTz,{el,t,limit:6});
+   const candidateBursts=(report.overlaps?.burstWindows||[]).filter(b=>(b.routines||[]).some(r=>r.routineId===report.routineId));
    renderOverlaps(output,{
-    hasConflicts:(report.candidateConflicts||[]).length>0,
+    hasConflicts:(report.candidateConflicts||[]).length>0||candidateBursts.length>0,
     exactCollisionCount:(report.candidateConflicts||[]).length,
-    burstWindowCount:0,
+    burstWindowCount:candidateBursts.length,
     concurrencyPeak:report.overlaps?.concurrencyPeak||{count:0},
     exactCollisions:report.candidateConflicts||[],
-    burstWindows:[]
+    burstWindows:candidateBursts
    },{el,t});
   }
  }

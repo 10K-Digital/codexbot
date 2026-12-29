@@ -187,8 +187,9 @@ function normalizeCandidateRoutine(existing,candidate){
  if(candidate.schedule&&typeof candidate.schedule==='object'){
   // schedule takes precedence over legacy persisted cron when editing
   delete merged.cron;
-  // rescheduling clears previous dispatchedAt so once routines can be previewed again
-  if(candidate.schedule.kind==='once'||existing?.dispatchedAt){
+  // rescheduling clears previous dispatchedAt only when schedule actually changed
+  const scheduleChanged=!existing||JSON.stringify(candidate.schedule)!==JSON.stringify(existing.schedule);
+  if(scheduleChanged&&existing?.dispatchedAt){
    delete merged.dispatchedAt;
   }
  }
@@ -375,6 +376,7 @@ export function createRoutinePreviewService({
   const scopedInput={...parsed,routines:filteredRoutines};
   const safeHours=clampHours(hours,DEFAULT_HOURS);
   const safeMaxEvents=clampMaxEvents(maxEvents,DEFAULT_MAX_EVENTS);
+  const simMaxEvents=Math.max(safeMaxEvents,MAX_ALLOWED_EVENTS);
   const estDuration=Math.max(1,Number(burstWindowMinutes)||5);
   const concLimit=Math.max(1,(Number(burstThreshold)||3)-1);
 
@@ -384,7 +386,7 @@ export function createRoutinePreviewService({
    defaultTimezone:baseDefaultTz,
    timezoneOverride:timezoneOverride?validTimezone(timezoneOverride):undefined,
    includeDisabled,
-   maxEvents:safeMaxEvents,
+   maxEvents:simMaxEvents,
    estimatedDurationMinutes:estDuration,
    concurrencyLimit:concLimit
   });
@@ -430,7 +432,7 @@ export function createRoutinePreviewService({
     errorCount:validation.errorCount+extraErrors.length,
     warningCount:validation.warningCount+onlyWarnings.length
    },
-   upcomingRuns:enrichEvents(report.events,displayTz),
+   upcomingRuns:enrichEvents(report.events.slice(0,safeMaxEvents),displayTz),
    overlaps,
    validation:{
     valid:validation.errorCount+extraErrors.length===0,
@@ -547,6 +549,9 @@ export function createRoutinePreviewService({
   const safeDuration=clampHours(durationHours,6);
   const endMs=outageEnd!==undefined?new Date(outageEnd).getTime():startMs+safeDuration*HOUR_MS;
   if(!Number.isFinite(endMs)||endMs<=startMs)throw Error('Fim da indisponibilidade deve ser posterior ao início.');
+  if(endMs-startMs>MAX_PREVIEW_HOURS*HOUR_MS){
+   throw Error(`A janela de indisponibilidade não pode exceder ${MAX_PREVIEW_HOURS/24} dias.`);
+  }
 
   const result=simulateOutageRecovery(scopedInput,{
    outageStart:startMs,
