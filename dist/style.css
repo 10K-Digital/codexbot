@@ -179,3 +179,19 @@ body.browser-fullscreen-open{overflow:hidden}
 button.danger{color:var(--danger,#b94141);border:1px solid currentColor;background:transparent}button.danger:hover{background:color-mix(in srgb,var(--danger,#b94141) 10%,transparent)}
 
 .public-access-settings{padding-bottom:24px;margin-bottom:24px;border-bottom:1px solid var(--border,#394150)}.public-access-settings input:not([type=checkbox]){display:block;box-sizing:border-box;width:100%;margin:6px 0 16px}.public-access-settings details{margin:16px 0}.public-access-settings summary{cursor:pointer;margin-bottom:12px}.public-access-settings button{margin:8px 8px 0 0}.public-enable{display:flex;align-items:center;gap:10px;margin:16px 0}
+
+/* Routine schedule & conflict preview (read-only) */
+.routine-preview{margin-top:1rem;padding:1rem;border:1px solid var(--border,rgba(128,128,128,.25));border-radius:12px;display:flex;flex-direction:column;gap:.75rem;}
+.routine-editor-preview{margin-top:1.25rem;}
+.preview-readonly-badge{font-size:.82rem;opacity:.85;margin:0;padding:.4rem .6rem;border-radius:8px;background:rgba(128,128,128,.12);}
+.preview-controls{display:flex;flex-wrap:wrap;gap:.5rem;}
+.preview-section{display:flex;flex-direction:column;gap:.4rem;}
+.preview-section h4{margin:.25rem 0 0;font-size:.95rem;}
+.preview-runs,.preview-diff-list{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:.3rem;font-size:.88rem;}
+.preview-run-item{display:flex;justify-content:space-between;gap:.75rem;padding:.35rem .5rem;border-radius:6px;background:rgba(128,128,128,.08);}
+.preview-run-time{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap;}
+.preview-conflicts,.preview-issues{display:flex;flex-direction:column;gap:.5rem;}
+.preview-conflict-card,.preview-issue{padding:.6rem .75rem;border-radius:8px;border-left:3px solid currentColor;background:rgba(128,128,128,.08);}
+.preview-conflict-card.same-agent,.preview-issue-error{border-left-color:#d9480f;background:rgba(217,72,15,.1);}
+.preview-issue-warning,.preview-burst-card{border-left-color:#e67700;background:rgba(230,119,0,.1);}
+.preview-meta,.preview-diff-summary{font-size:.85rem;margin:0;opacity:.9;}
