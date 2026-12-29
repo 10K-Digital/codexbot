@@ -16,7 +16,7 @@ export function sanitizeErrorText(value){
   .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,'[redacted]')
   .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,'$1[redacted]@')
   .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,'$1[redacted]')
-  .replace(/\b((?:api[_-]?key|token|secret|password|passwd|auth)\s*[=:]\s*)([^\s&;,]+)/gi,'$1[redacted]')
+  .replace(/(["']?(?:api[_-]?key|token|secret|password|passwd|authorization|auth)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;}\]]+)/gi,'$1[redacted]')
   .replace(/\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g,'[redacted]');
  return redacted.length>MAX_ERROR_LENGTH?redacted.slice(0,MAX_ERROR_LENGTH-1)+'…':redacted;
 }
@@ -345,5 +345,6 @@ export function renderRoutineHistoryPanel({
   list.append(item);
  }
  wrap.append(list);
+ if(filtered.length>50)wrap.append(el('p',{class:'muted'},t('Exibindo as 50 execuções mais recentes de {total}.',{total:filtered.length})));
  return wrap;
 }

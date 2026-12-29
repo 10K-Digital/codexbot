@@ -103,6 +103,10 @@ test('filterRoutineRuns rejects future timestamps and summarizeRoutineRuns compu
  assert.equal(formatDuration(125000),'2m 5s');
  assert.equal(formatDuration(null),'—');
  assert.equal(sanitizeErrorText('   '),null);
+ const redactedJson=sanitizeErrorText('Failed: {"password":"example-value","token":"abc def"} auth=\'top secret\'');
+ assert.ok(!redactedJson.includes('example-value'));
+ assert.ok(!redactedJson.includes('abc def'));
+ assert.ok(!redactedJson.includes('top secret'));
 });
 
 test('renderRoutineSummaryStrip and renderRoutineHistoryPanel work with real el() contract and keep KPIs accurate under status filter',()=>{
