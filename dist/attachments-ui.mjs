@@ -481,12 +481,19 @@ export function syncAttachmentTray(tray, items, {
   }
 
   const activeDoc = tray.ownerDocument || (typeof document !== 'undefined' ? document : null);
-  const nextIds = new Set();
+  const nextIds = new Set(items.map((item) => item.itemId));
   const stats = { created: 0, reused: 0, replaced: 0, removed: 0 };
+
+  for (const [id, child] of existingById.entries()) {
+    if (!nextIds.has(id)) {
+      child.remove();
+      existingById.delete(id);
+      stats.removed += 1;
+    }
+  }
 
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
-    nextIds.add(item.itemId);
     const renderKey = getRenderKey(item);
     const existing = existingById.get(item.itemId);
     let node;
@@ -519,12 +526,105 @@ export function syncAttachmentTray(tray, items, {
     }
   }
 
-  for (const [id, child] of existingById.entries()) {
-    if (!nextIds.has(id)) {
-      child.remove();
-      stats.removed += 1;
+  return stats;
+}
+
+export function renderAttachmentCard(item, {
+  el,
+  button,
+  t = (text) => text,
+  locale = () => 'pt-BR',
+  fileURL = (file) => file?.url || '',
+  openPdfPreview = null,
+  tray = null,
+  isSending = () => false,
+  getCurrentItem = null,
+  onCancel = () => {},
+  onRemove = () => {},
+  onRetry = () => {},
+  onEscape = null,
+} = {}) {
+  const card = el('div', {
+    class: `attachment-card attachment-status-${item.status}`,
+    role: 'listitem',
+    tabindex: '0',
+    'data-item-id': item.itemId,
+    'aria-label': `${item.name} (${formatFileSize(item.size, locale())})`,
+  });
+
+  card.addEventListener?.('keydown', (e) => {
+    const cards = tray ? [...tray.querySelectorAll('.attachment-card')] : [];
+    const index = cards.indexOf(card);
+    if (e.key === 'ArrowRight' && index >= 0 && cards[index + 1]) {
+      e.preventDefault();
+      cards[index + 1].focus();
+    } else if (e.key === 'ArrowLeft' && index > 0 && cards[index - 1]) {
+      e.preventDefault();
+      cards[index - 1].focus();
+    } else if (e.key === 'Escape' && typeof onEscape === 'function') {
+      e.preventDefault();
+      onEscape();
+    } else if (e.key === 'Delete' && e.target === card && !isSending()) {
+      e.preventDefault();
+      const current = typeof getCurrentItem === 'function' ? getCurrentItem(item.itemId) : item;
+      if (!current) return;
+      if (current.status === 'queued' || current.status === 'uploading') onCancel(current.itemId);
+      else onRemove(current.itemId);
+    }
+  });
+
+  const sendingNow = Boolean(isSending());
+  if (item.status === 'done' && item.attachment) {
+    const f = item.attachment;
+    const url = fileURL(f);
+    if (f.mime?.startsWith('image/')) {
+      const img = el('img', { src: url, alt: f.name, loading: 'lazy' });
+      const link = el('a', { href: url, target: '_blank', rel: 'noopener' });
+      link.append(img);
+      card.append(link);
+    } else if (f.mime?.startsWith('video/')) {
+      card.append(el('video', { src: url, controls: '', preload: 'metadata', playsinline: '' }));
+    } else if (f.mime?.startsWith('audio/')) {
+      card.append(el('audio', { src: url, controls: '', preload: 'metadata' }));
+    } else if (f.mime === 'application/pdf' && typeof openPdfPreview === 'function') {
+      card.append(button(t('Prévia do PDF'), () => openPdfPreview(f, url)));
+    } else {
+      card.append(el('span', { class: 'file-symbol' }, t('Arquivo')));
+    }
+    card.append(
+      el('a', { href: url, target: '_blank', rel: 'noopener', class: 'file-name' }, f.name),
+      el('small', {}, formatFileSize(f.size, locale())),
+    );
+    const removeBtn = button(t('Remover'), () => onRemove(item.itemId), 'secondary');
+    removeBtn.disabled = sendingNow;
+    card.append(removeBtn);
+  } else {
+    card.append(el('span', { class: 'file-name' }, item.name), el('small', {}, formatFileSize(item.size, locale())));
+    if (item.status === 'queued' || item.status === 'uploading') {
+      const progress = el('progress', {
+        max: '100',
+        value: String(item.progress),
+        'data-progress-bar': '',
+        'aria-label': t('Progresso do envio'),
+      });
+      card.append(
+        progress,
+        el('small', { 'data-progress-label': '' }, item.status === 'queued' ? t('Na fila…') : `${item.progress}%`),
+      );
+      const cancelBtn = button(t('Cancelar'), () => onCancel(item.itemId), 'secondary');
+      cancelBtn.disabled = sendingNow;
+      card.append(cancelBtn);
+    } else if (item.status === 'error') {
+      card.append(el('p', { class: 'attachment-error', role: 'alert' }, t(item.error || 'Falha ao enviar anexo.')));
+      const actions = el('div', { class: 'attachment-actions' });
+      const retryBtn = button(t('Tentar novamente'), () => onRetry(item.itemId), 'secondary');
+      const removeBtn = button(t('Remover'), () => onRemove(item.itemId), 'secondary');
+      retryBtn.disabled = sendingNow;
+      removeBtn.disabled = sendingNow;
+      actions.append(retryBtn, removeBtn);
+      card.append(actions);
     }
   }
 
-  return stats;
+  return card;
 }
