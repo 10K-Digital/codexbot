@@ -133,7 +133,7 @@ async function connect(){if(ready)return;if(connectionPromise)return connectionP
   const env={...process.env};delete env.OPENAI_API_KEY;delete env.CODEX_API_KEY;
   const bundled='/Applications/ChatGPT.app/Contents/Resources/codex';
   child=spawn(process.env.EQUIPE_CODEX||(fs.existsSync(bundled)?bundled:'codex'),['app-server','--listen','stdio://'],{cwd:ROOT,env,stdio:['pipe','pipe','pipe']});
-  const log=openBoundedLog(path.join(DATA,'codex.log'));child.stderr.pipe(log);
+  const log=openBoundedLog(path.join(DATA,'codex.log'));log.on('error',()=>{child.stderr.unpipe(log);child.stderr.resume();});child.stderr.pipe(log);
   const executor=child;readline.createInterface({input:executor.stdout}).on('line',line=>{if(executor!==child)return;try{const x=JSON.parse(line);if(x.id!==undefined&&x.method)void handleRequest(x,executor).catch(e=>{connectionError=e.message;});else if(x.id!==undefined){const r=requests.get(x.id);if(r){clearTimeout(r.timer);requests.delete(x.id);x.error?r.reject(Error(x.error.message)):r.resolve(x.result);}}else handleEvent(x);}catch{}});
   child.on('error',e=>{connectionError=e.message;});
   child.on('exit',()=>{ready=false;voiceResetPromise=Promise.resolve(liveVoice.reset());threads.clear();threadAgent.clear();pending.clear();for(const r of requests.values()){clearTimeout(r.timer);r.reject(Error('Codex encerrou.'));}requests.clear();for(const j of running.values()){j.status='interrupted';j.finishedAt=timestamp();delete j.resumeQueued;j.error='Codex desconectou. Revise antes de repetir.';failureMemory.record(j,{terminal:true,event:'disconnect'});}for(const m of state.messages)if(m.streaming)m.streaming=false;running.clear();persist();});

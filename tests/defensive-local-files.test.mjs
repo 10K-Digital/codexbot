@@ -59,6 +59,14 @@ test('openBoundedLog enforces 0o600 permissions, rotates oversized logs, and han
 
  // Non-fatal error listener is attached so stream errors do not throw uncaught.
  assert.ok(stream2.listenerCount('error')>=1);
+
+ // Refuses to open symlink log targets.
+ const outside=path.join(root,'outside.log');
+ fs.writeFileSync(outside,'untouched\n');
+ const symLog=path.join(root,'logs','symlink.log');
+ fs.symlinkSync(outside,symLog);
+ assert.throws(()=>openBoundedLog(symLog),/symlink/i);
+ assert.equal(fs.readFileSync(outside,'utf8'),'untouched\n');
 });
 
 test('createFailureMemory bounds diagnostic retention and writes atomically with 0o600',async t=>{

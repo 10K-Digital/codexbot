@@ -49,6 +49,7 @@ export function openBoundedLog(file,{maxBytes=5*1024*1024,mode=0o600,dirMode=0o7
  fs.mkdirSync(path.dirname(file),{recursive:true,mode:dirMode});
  try{
   const stat=fs.lstatSync(file);
+  if(stat.isSymbolicLink())throw Error('Refusing to open symlink log file.');
   if(stat.isFile()&&stat.size>=maxBytes){
    const rotated=`${file}.1`;
    fs.renameSync(file,rotated);
@@ -59,7 +60,9 @@ export function openBoundedLog(file,{maxBytes=5*1024*1024,mode=0o600,dirMode=0o7
  }catch(error){
   if(error?.code!=='ENOENT')throw error;
  }
- const stream=fs.createWriteStream(file,{flags:'a',mode});
+ const fd=fs.openSync(file,fs.constants.O_APPEND|fs.constants.O_CREAT|fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW,mode);
+ fs.fchmodSync(fd,mode);
+ const stream=fs.createWriteStream(null,{fd,autoClose:true});
  stream.on('error',()=>{});
  return stream;
 }
