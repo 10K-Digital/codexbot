@@ -87,7 +87,8 @@ export function setupPromptLibrary({
     box.append(el('p', { class: 'muted' }, t('Preencha as variáveis antes de inserir no compositor. A mensagem não será enviada automaticamente.')));
 
     const values = Object.fromEntries(variables.map(name => [name, '']));
-    const preview = el('pre', { class: 'prompt-preview' }, fillVariables(prompt.content, values));
+    const previewLabelId = 'prompt-preview-label-' + Math.random().toString(36).slice(2, 6);
+    const preview = el('pre', { class: 'prompt-preview', 'aria-labelledby': previewLabelId }, fillVariables(prompt.content, values));
 
     const form = el('form', { class: 'prompt-variables-form' });
     const inputs = [];
@@ -107,7 +108,7 @@ export function setupPromptLibrary({
       inputs.push(input);
     }
 
-    form.append(el('label', {}, t('Prévia do texto')), preview);
+    form.append(el('label', { id: previewLabelId }, t('Prévia do texto')), preview);
 
     const actions = el('div', { class: 'actions' });
     const insertBtn = el('button', { type: 'submit', class: 'primary' }, t('Inserir no compositor'));
@@ -276,6 +277,7 @@ export function setupPromptLibrary({
   }
 
   function openLibrary() {
+    pendingDeleteId = null;
     const box = el('div', { class: 'prompt-library-view' });
     const importInput = el('input', { type: 'file', accept: 'application/json,.json', hidden: '' });
     importInput.onchange = () => {
@@ -317,7 +319,7 @@ export function setupPromptLibrary({
 
     const listContainer = el('div', { class: 'prompt-list' });
 
-    function renderList() {
+    function renderList(focusTarget = null) {
       const items = store.list({ query: searchQuery, favoritesOnly });
       listContainer.replaceChildren();
       if (!items.length) {
@@ -325,9 +327,11 @@ export function setupPromptLibrary({
           ? t('Nenhum prompt encontrado para este filtro.')
           : t('Nenhum prompt salvo ainda. Crie um novo ou salve o texto atual do compositor.');
         listContainer.append(el('p', { class: 'empty' }, emptyMsg));
+        if (focusTarget) searchInput.focus();
         return;
       }
 
+      let nodeToFocus = null;
       for (const item of items) {
         const card = el('article', { class: 'card prompt-card' });
         const head = el('div', { class: 'prompt-card-head' });
@@ -347,13 +351,14 @@ export function setupPromptLibrary({
 
         const favBtn = button('', () => {
           store.toggleFavorite(item.id);
-          renderList();
+          renderList({ id: item.id, action: 'fav' });
         }, 'icon-button prompt-fav-btn' + (item.favorite ? ' active' : ''));
         favBtn.append(icon('star'));
-        const favLabel = item.favorite ? t('Remover dos favoritos') : t('Marcar como favorito');
-        favBtn.title = favLabel;
+        const favLabel = t('Marcar como favorito');
+        favBtn.title = item.favorite ? t('Remover dos favoritos') : favLabel;
         favBtn.setAttribute('aria-label', favLabel);
         favBtn.setAttribute('aria-pressed', String(item.favorite));
+        if (focusTarget?.id === item.id && focusTarget.action === 'fav') nodeToFocus = favBtn;
 
         head.append(titleGroup, favBtn);
 
@@ -367,30 +372,33 @@ export function setupPromptLibrary({
         );
 
         if (pendingDeleteId === item.id) {
-          actions.append(
-            button(t('Confirmar exclusão'), () => {
-              store.remove(item.id);
-              pendingDeleteId = null;
-              toast('Prompt excluído.');
-              renderList();
-            }, 'danger'),
-            button(t('Cancelar'), () => {
-              pendingDeleteId = null;
-              renderList();
-            }),
-          );
+          const confirmBtn = button(t('Confirmar exclusão'), () => {
+            store.remove(item.id);
+            pendingDeleteId = null;
+            toast('Prompt excluído.');
+            renderList({ action: 'search' });
+          }, 'danger');
+          const cancelBtn = button(t('Cancelar'), () => {
+            pendingDeleteId = null;
+            renderList({ id: item.id, action: 'delete' });
+          });
+          if (focusTarget?.id === item.id && focusTarget.action === 'confirm-delete') nodeToFocus = confirmBtn;
+          actions.append(confirmBtn, cancelBtn);
         } else {
-          actions.append(
-            button(t('Excluir'), () => {
-              pendingDeleteId = item.id;
-              renderList();
-            }, 'danger'),
-          );
+          const deleteBtn = button(t('Excluir'), () => {
+            pendingDeleteId = item.id;
+            renderList({ id: item.id, action: 'confirm-delete' });
+          }, 'danger');
+          if (focusTarget?.id === item.id && focusTarget.action === 'delete') nodeToFocus = deleteBtn;
+          actions.append(deleteBtn);
         }
 
         card.append(head, snippet, actions);
         listContainer.append(card);
       }
+
+      if (nodeToFocus) nodeToFocus.focus();
+      else if (focusTarget?.action === 'search') searchInput.focus();
     }
 
     searchInput.addEventListener('input', () => {

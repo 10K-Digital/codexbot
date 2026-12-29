@@ -185,8 +185,14 @@ test('UI integration: renders text safely, fills variables, and never auto-submi
 
   try {
     const promptInput = new FakeNode('textarea');
-    const footer = new FakeNode('div');
     let submitted = false;
+    let dispatchedEvents = 0;
+    promptInput.form = {
+      submit() { submitted = true; },
+      requestSubmit() { submitted = true; },
+    };
+    promptInput.dispatchEvent = () => { dispatchedEvents++; };
+    const footer = new FakeNode('div');
     let insertedCount = 0;
     let dialogContent = null;
     let dialogClosed = false;
@@ -250,6 +256,20 @@ test('UI integration: renders text safely, fills variables, and never auto-submi
     assert.equal(dialogClosed, true);
     assert.equal(promptInput.focused, true);
     assert.equal(submitted, false);
+    assert.equal(dispatchedEvents, 0);
+
+    // Focus is preserved when toggling favorite and entering delete confirmation
+    ui.openLibrary();
+    const favBtn = dialogContent.findAll(n => n.className.includes('prompt-fav-btn'))[0];
+    favBtn.dispatch('click');
+    const updatedFavBtn = dialogContent.findAll(n => n.className.includes('prompt-fav-btn'))[0];
+    assert.equal(updatedFavBtn.focused, true);
+    assert.equal(updatedFavBtn.getAttribute('aria-pressed'), 'true');
+
+    const delBtn = dialogContent.findAll(n => n.tagName === 'BUTTON' && n.textContent === 'Excluir')[0];
+    delBtn.dispatch('click');
+    const confirmBtn = dialogContent.findAll(n => n.tagName === 'BUTTON' && n.textContent === 'Confirmar exclusão')[0];
+    assert.equal(confirmBtn.focused, true);
   } finally {
     globalThis.document = prevDoc;
   }
@@ -269,5 +289,16 @@ test('all prompt library i18n keys have en and es translations', () => {
     assert.ok(messages[key], `Missing translation entry for: ${key}`);
     assert.ok(typeof messages[key].en === 'string' && messages[key].en.length > 0, `Missing en translation for: ${key}`);
     assert.ok(typeof messages[key].es === 'string' && messages[key].es.length > 0, `Missing es translation for: ${key}`);
+  }
+});
+
+test('server.mjs serves all relative ES module imports used by dist/app.js and prompt-library-ui.mjs', () => {
+  const serverSource = readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  for (const file of ['../dist/app.js', '../dist/prompt-library-ui.mjs']) {
+    const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+    for (const m of source.matchAll(/from\s+['"]\.\/([^'"]+)['"]/g)) {
+      const route = `'/${m[1]}':'${m[1]}'`;
+      assert.ok(serverSource.includes(route), `server.mjs is missing static route ${route} imported by ${file}`);
+    }
   }
 });
