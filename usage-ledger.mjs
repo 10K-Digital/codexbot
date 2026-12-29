@@ -6,9 +6,17 @@ export const SCHEMA_VERSION = 1;
 
 const VALID_STATUSES = new Set(['ok', 'error', 'cancelled', 'timeout']);
 const MAX_ID_LENGTH = 128;
+const MAX_ROTATED_FILES_LIMIT = 1000;
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES = 5;
 const DEFAULT_BUCKET_MS = 60 * 60 * 1000;
+const LOCK_STALE_MS = 30_000;
+const LOCK_RETRY_LIMIT = 200;
+
+// Strict identifier format: no whitespace, prose, or control characters
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._:@/-]+$/;
+// Reject obvious secret/credential prefixes even if they match SAFE_IDENTIFIER_RE
+const SECRET_LIKE_RE = /^(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/;
 
 function sanitizeIdentifier(value, fieldName, { required = false, fallback = null } = {}) {
   if (value === undefined || value === null || value === '') {
@@ -30,16 +38,24 @@ function sanitizeIdentifier(value, fieldName, { required = false, fallback = nul
   if (trimmed.length > MAX_ID_LENGTH) {
     throw new RangeError(`${fieldName} exceeds max length of ${MAX_ID_LENGTH} characters`);
   }
-  if (/[\r\n\0\t]/.test(trimmed)) {
-    throw new TypeError(`${fieldName} must not contain control characters`);
+  if (!SAFE_IDENTIFIER_RE.test(trimmed)) {
+    throw new TypeError(`${fieldName} contains disallowed characters (identifiers only, no whitespace or prose)`);
+  }
+  if (SECRET_LIKE_RE.test(trimmed)) {
+    throw new TypeError(`${fieldName} appears to contain a secret or credential`);
   }
   return trimmed;
 }
 
-function sanitizeNonNegativeInt(value, fieldName, fallback = 0) {
+function sanitizeNonNegativeInt(value, fieldName, fallback = 0, max = Number.MAX_SAFE_INTEGER) {
   if (value === undefined || value === null) return fallback;
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
-    throw new RangeError(`${fieldName} must be a non-negative integer`);
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > max
+  ) {
+    throw new RangeError(`${fieldName} must be a non-negative safe integer <= ${max}`);
   }
   return value;
 }
@@ -79,9 +95,18 @@ function parseTimestampMs(value, fieldName = 'timestamp') {
   throw new TypeError(`${fieldName} must be a Date, epoch ms number, or ISO-8601 string`);
 }
 
+function setNullProtoProp(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 /**
- * Validates and normalizes a usage event using a strict allowlist so prompts,
- * tool payloads, and secrets are never persisted.
+ * Validates and normalizes a usage event using a strict allowlist and
+ * identifier format rules so prompts, tool payloads, and secrets are never persisted.
  */
 export function normalizeUsageEvent(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -142,9 +167,15 @@ function getRotatedPath(filePath, index) {
   return `${filePath}.${index}`;
 }
 
-function listLedgerFiles(filePath, maxRotatedFiles = DEFAULT_MAX_ROTATED_FILES) {
+export function listLedgerFiles(filePath, maxRotatedFiles = DEFAULT_MAX_ROTATED_FILES) {
+  const bounded = sanitizeNonNegativeInt(
+    maxRotatedFiles,
+    'maxRotatedFiles',
+    DEFAULT_MAX_ROTATED_FILES,
+    MAX_ROTATED_FILES_LIMIT
+  );
   const files = [];
-  for (let i = maxRotatedFiles; i >= 1; i -= 1) {
+  for (let i = bounded; i >= 1; i -= 1) {
     const candidate = getRotatedPath(filePath, i);
     if (fs.existsSync(candidate)) {
       files.push(candidate);
@@ -156,12 +187,26 @@ function listLedgerFiles(filePath, maxRotatedFiles = DEFAULT_MAX_ROTATED_FILES) 
   return files;
 }
 
+function isPersistedRecordShape(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  if (parsed.schemaVersion !== SCHEMA_VERSION) return false;
+  if (typeof parsed.eventId !== 'string' || !parsed.eventId.trim()) return false;
+  if (typeof parsed.timestamp !== 'string' || !Number.isFinite(Date.parse(parsed.timestamp))) return false;
+  if (typeof parsed.model !== 'string' || !parsed.model.trim()) return false;
+  if (typeof parsed.inputTokens !== 'number' || typeof parsed.outputTokens !== 'number') return false;
+  if (typeof parsed.totalTokens !== 'number' || typeof parsed.durationMs !== 'number') return false;
+  return true;
+}
+
 function parseLedgerLine(line) {
   if (!line || !line.trim()) return { kind: 'empty' };
   let parsed;
   try {
     parsed = JSON.parse(line);
   } catch {
+    return { kind: 'corrupted' };
+  }
+  if (!isPersistedRecordShape(parsed)) {
     return { kind: 'corrupted' };
   }
   try {
@@ -174,13 +219,14 @@ function parseLedgerLine(line) {
 
 /**
  * Reads and deduplicates events from an append-only JSONL ledger and its rotated
- * files, tolerating truncated or corrupted lines.
+ * files, tolerating truncated or corrupted lines without inventing missing fields.
  */
 export function readUsageLedger(filePath, options = {}) {
   const maxRotatedFiles = sanitizeNonNegativeInt(
     options.maxRotatedFiles,
     'maxRotatedFiles',
-    DEFAULT_MAX_ROTATED_FILES
+    DEFAULT_MAX_ROTATED_FILES,
+    MAX_ROTATED_FILES_LIMIT
   );
   const sinceMs = options.since !== undefined && options.since !== null
     ? parseTimestampMs(options.since, 'since')
@@ -247,15 +293,86 @@ export function readUsageLedger(filePath, options = {}) {
   return { events, stats };
 }
 
+function withFileLock(lockPath, fn) {
+  let fd = null;
+  for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock disappeared between open and stat; retry immediately
+        continue;
+      }
+      // Brief synchronous pause using Atomics.wait
+      const sab = new SharedArrayBuffer(4);
+      Atomics.wait(new Int32Array(sab), 0, 0, 5);
+    }
+  }
+  if (fd === null) {
+    throw new Error(`Timed out acquiring usage ledger lock: ${lockPath}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function fileNeedsLeadingNewline(filePath) {
+  if (!fs.existsSync(filePath)) return false;
+  const stat = fs.statSync(filePath);
+  if (stat.size === 0) return false;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(1);
+    fs.readSync(fd, buf, 0, 1, stat.size - 1);
+    return buf[0] !== 0x0a;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function computeLedgerFingerprint(filePath, maxRotatedFiles) {
+  const files = listLedgerFiles(filePath, maxRotatedFiles);
+  return files
+    .map((f) => {
+      try {
+        const st = fs.statSync(f);
+        return `${f}:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+      } catch {
+        return `${f}:missing`;
+      }
+    })
+    .join('|');
+}
+
 /**
- * Creates a local append-only usage ledger with validation, idempotency,
- * size-based rotation, and truncated-line tolerance.
+ * Creates a local append-only usage ledger with validation, cross-writer
+ * idempotency, size-based rotation, and truncated-line recovery.
  */
 export function createUsageLedger(options) {
   if (!options || typeof options.filePath !== 'string' || !options.filePath.trim()) {
     throw new TypeError('createUsageLedger requires a non-empty filePath');
   }
   const filePath = path.resolve(options.filePath);
+  const lockPath = `${filePath}.lock`;
   const maxFileBytes = sanitizeNonNegativeInt(
     options.maxFileBytes,
     'maxFileBytes',
@@ -267,18 +384,23 @@ export function createUsageLedger(options) {
   const maxRotatedFiles = sanitizeNonNegativeInt(
     options.maxRotatedFiles,
     'maxRotatedFiles',
-    DEFAULT_MAX_ROTATED_FILES
+    DEFAULT_MAX_ROTATED_FILES,
+    MAX_ROTATED_FILES_LIMIT
   );
 
-  let seenIds = null;
+  let seenIds = new Set();
+  let lastFingerprint = null;
 
-  function ensureIndexLoaded() {
-    if (seenIds !== null) return;
-    seenIds = new Set();
+  function refreshIndexFromDisk() {
+    const fp = computeLedgerFingerprint(filePath, maxRotatedFiles);
+    if (fp === lastFingerprint) return;
+    const nextIds = new Set();
     const { events } = readUsageLedger(filePath, { maxRotatedFiles });
     for (const event of events) {
-      seenIds.add(event.eventId);
+      nextIds.add(event.eventId);
     }
+    seenIds = nextIds;
+    lastFingerprint = fp;
   }
 
   function rotateIfNeeded(incomingBytes) {
@@ -308,39 +430,57 @@ export function createUsageLedger(options) {
     return true;
   }
 
-  function record(rawEvent) {
-    ensureIndexLoaded();
-    const event = normalizeUsageEvent(rawEvent);
+  function appendEventLocked(event) {
+    refreshIndexFromDisk();
     if (seenIds.has(event.eventId)) {
       return { recorded: false, duplicate: true, rotated: false, event };
     }
 
-    const line = `${JSON.stringify(event)}\n`;
-    const lineBytes = Buffer.byteLength(line, 'utf8');
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const rotated = rotateIfNeeded(lineBytes);
-    fs.appendFileSync(filePath, line, 'utf8');
-    seenIds.add(event.eventId);
+    const baseLine = `${JSON.stringify(event)}\n`;
+    const needsPrefix = fileNeedsLeadingNewline(filePath);
+    const incomingBytes = Buffer.byteLength(baseLine, 'utf8') + (needsPrefix ? 1 : 0);
+    const rotated = rotateIfNeeded(incomingBytes);
+    const payload = !rotated && needsPrefix ? `\n${baseLine}` : baseLine;
+
+    fs.appendFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    if (rotated) {
+      // Re-sync retained IDs after pruning oldest rotated file
+      lastFingerprint = null;
+      refreshIndexFromDisk();
+    } else {
+      seenIds.add(event.eventId);
+      lastFingerprint = computeLedgerFingerprint(filePath, maxRotatedFiles);
+    }
 
     return { recorded: true, duplicate: false, rotated, event };
+  }
+
+  function record(rawEvent) {
+    const event = normalizeUsageEvent(rawEvent);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    return withFileLock(lockPath, () => appendEventLocked(event));
   }
 
   function recordBatch(rawEvents) {
     if (!Array.isArray(rawEvents)) {
       throw new TypeError('recordBatch expects an array of events');
     }
-    const results = [];
-    let recordedCount = 0;
-    let duplicateCount = 0;
-    let rotationCount = 0;
-    for (const raw of rawEvents) {
-      const res = record(raw);
-      results.push(res);
-      if (res.recorded) recordedCount += 1;
-      if (res.duplicate) duplicateCount += 1;
-      if (res.rotated) rotationCount += 1;
-    }
-    return { recordedCount, duplicateCount, rotationCount, results };
+    const normalized = rawEvents.map((raw) => normalizeUsageEvent(raw));
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    return withFileLock(lockPath, () => {
+      const results = [];
+      let recordedCount = 0;
+      let duplicateCount = 0;
+      let rotationCount = 0;
+      for (const event of normalized) {
+        const res = appendEventLocked(event);
+        results.push(res);
+        if (res.recorded) recordedCount += 1;
+        if (res.duplicate) duplicateCount += 1;
+        if (res.rotated) rotationCount += 1;
+      }
+      return { recordedCount, duplicateCount, rotationCount, results };
+    });
   }
 
   function read(readOptions = {}) {
@@ -425,7 +565,7 @@ function summarizeEvents(events, pricingTable = null) {
 /**
  * Estimates optional cost from a caller-provided pricing table:
  * `{ [model]: { inputPer1M, outputPer1M, cachedInputPer1M? } }`.
- * Does not hardcode prices or mutate billing.
+ * Requires applicable rate fields; incomplete entries are reported as unpriced.
  */
 export function estimateCost(events, pricingTable, options = {}) {
   if (!pricingTable || typeof pricingTable !== 'object') {
@@ -442,14 +582,30 @@ export function estimateCost(events, pricingTable, options = {}) {
   const unpricedModels = new Set();
 
   for (const event of events) {
-    const rate = pricingTable[event.model];
-    if (!rate || typeof rate !== 'object') {
+    if (!Object.hasOwn(pricingTable, event.model)) {
       unpricedModels.add(event.model);
       continue;
     }
-    const inputPer1M = sanitizeNonNegativeNumber(rate.inputPer1M, `pricing.${event.model}.inputPer1M`, 0);
-    const outputPer1M = sanitizeNonNegativeNumber(rate.outputPer1M, `pricing.${event.model}.outputPer1M`, 0);
-    const hasCachedRate = rate.cachedInputPer1M !== undefined && rate.cachedInputPer1M !== null;
+    const rate = pricingTable[event.model];
+    if (!rate || typeof rate !== 'object' || Array.isArray(rate)) {
+      unpricedModels.add(event.model);
+      continue;
+    }
+
+    const hasInputRate = Object.hasOwn(rate, 'inputPer1M') && rate.inputPer1M !== undefined && rate.inputPer1M !== null;
+    const hasOutputRate = Object.hasOwn(rate, 'outputPer1M') && rate.outputPer1M !== undefined && rate.outputPer1M !== null;
+    if ((event.inputTokens > 0 && !hasInputRate) || (event.outputTokens > 0 && !hasOutputRate)) {
+      unpricedModels.add(event.model);
+      continue;
+    }
+
+    const inputPer1M = hasInputRate
+      ? sanitizeNonNegativeNumber(rate.inputPer1M, `pricing.${event.model}.inputPer1M`, 0)
+      : 0;
+    const outputPer1M = hasOutputRate
+      ? sanitizeNonNegativeNumber(rate.outputPer1M, `pricing.${event.model}.outputPer1M`, 0)
+      : 0;
+    const hasCachedRate = Object.hasOwn(rate, 'cachedInputPer1M') && rate.cachedInputPer1M !== undefined && rate.cachedInputPer1M !== null;
     const cachedPer1M = hasCachedRate
       ? sanitizeNonNegativeNumber(rate.cachedInputPer1M, `pricing.${event.model}.cachedInputPer1M`, 0)
       : inputPer1M;
@@ -477,14 +633,7 @@ export function estimateCost(events, pricingTable, options = {}) {
   };
 }
 
-/**
- * Aggregates usage events by totals, model, routine, and time window buckets.
- */
-export function aggregateUsage(events, options = {}) {
-  const bucketMs = sanitizeNonNegativeInt(options.bucketMs, 'bucketMs', DEFAULT_BUCKET_MS);
-  if (bucketMs < 1000) {
-    throw new RangeError('bucketMs must be at least 1000ms');
-  }
+function resolveObservationBounds(options = {}) {
   const nowMs = options.now !== undefined && options.now !== null
     ? parseTimestampMs(options.now, 'now')
     : Date.now();
@@ -496,7 +645,19 @@ export function aggregateUsage(events, options = {}) {
     : (windowMs !== null ? nowMs - windowMs : null);
   const untilMs = options.until !== undefined && options.until !== null
     ? parseTimestampMs(options.until, 'until')
-    : null;
+    : (windowMs !== null ? nowMs : null);
+  return { nowMs, sinceMs, untilMs };
+}
+
+/**
+ * Aggregates usage events by totals, model, routine, and time window buckets.
+ */
+export function aggregateUsage(events, options = {}) {
+  const bucketMs = sanitizeNonNegativeInt(options.bucketMs, 'bucketMs', DEFAULT_BUCKET_MS);
+  if (bucketMs < 1000) {
+    throw new RangeError('bucketMs must be at least 1000ms');
+  }
+  const { sinceMs, untilMs } = resolveObservationBounds(options);
   const pricingTable = options.pricingTable ?? null;
 
   const filtered = events.filter((event) => {
@@ -524,14 +685,14 @@ export function aggregateUsage(events, options = {}) {
     byBucketMap.get(bucketStart).push(event);
   }
 
-  const byModel = {};
+  const byModel = Object.create(null);
   for (const key of Array.from(byModelMap.keys()).sort()) {
-    byModel[key] = summarizeEvents(byModelMap.get(key), pricingTable);
+    setNullProtoProp(byModel, key, summarizeEvents(byModelMap.get(key), pricingTable));
   }
 
-  const byRoutine = {};
+  const byRoutine = Object.create(null);
   for (const key of Array.from(byRoutineMap.keys()).sort()) {
-    byRoutine[key] = summarizeEvents(byRoutineMap.get(key), pricingTable);
+    setNullProtoProp(byRoutine, key, summarizeEvents(byRoutineMap.get(key), pricingTable));
   }
 
   const byWindow = Array.from(byBucketMap.keys())
@@ -627,17 +788,15 @@ export function evaluateBudgets(aggregation, budgets = {}) {
   }
   if (budgets.byRoutine && typeof budgets.byRoutine === 'object') {
     for (const [routine, spec] of Object.entries(budgets.byRoutine)) {
-      const summary = aggregation.byRoutine[routine];
-      if (summary) {
-        alerts.push(...checkBudgetSpec('routine', routine, summary, spec));
+      if (Object.hasOwn(aggregation.byRoutine, routine)) {
+        alerts.push(...checkBudgetSpec('routine', routine, aggregation.byRoutine[routine], spec));
       }
     }
   }
   if (budgets.byModel && typeof budgets.byModel === 'object') {
     for (const [model, spec] of Object.entries(budgets.byModel)) {
-      const summary = aggregation.byModel[model];
-      if (summary) {
-        alerts.push(...checkBudgetSpec('model', model, summary, spec));
+      if (Object.hasOwn(aggregation.byModel, model)) {
+        alerts.push(...checkBudgetSpec('model', model, aggregation.byModel[model], spec));
       }
     }
   }
@@ -657,11 +816,11 @@ export function evaluateBudgets(aggregation, budgets = {}) {
 }
 
 /**
- * Detects anomalous executions relative to each routine's own baseline:
- * - `token_spike`: single run far above routine baseline token usage
- * - `duration_spike`: single run far above routine baseline duration
- * - `short_run_loop`: burst of many short runs in a tight time window
- * - `error_burst`: elevated error count/rate within a routine
+ * Detects anomalous executions relative to each routine's own preceding baseline:
+ * - `token_spike`: run far above preceding routine baseline token usage
+ * - `duration_spike`: run far above preceding routine baseline duration
+ * - `short_run_loop`: burst of many short (non-zero duration) runs in a tight window
+ * - `error_burst`: elevated error count/rate within the observed window
  */
 export function detectAnomalies(events, options = {}) {
   const minBaselineRuns = sanitizeNonNegativeInt(options.minBaselineRuns, 'minBaselineRuns', 5);
@@ -675,6 +834,19 @@ export function detectAnomalies(events, options = {}) {
   const errorBurstMinErrors = sanitizeNonNegativeInt(options.errorBurstMinErrors, 'errorBurstMinErrors', 3);
   const errorBurstMinRatio = sanitizeNonNegativeNumber(options.errorBurstMinRatio, 'errorBurstMinRatio', 0.5);
 
+  const obsSinceMs = options.observationSince !== undefined && options.observationSince !== null
+    ? parseTimestampMs(options.observationSince, 'observationSince')
+    : null;
+  const obsUntilMs = options.observationUntil !== undefined && options.observationUntil !== null
+    ? parseTimestampMs(options.observationUntil, 'observationUntil')
+    : null;
+
+  const inObservationWindow = (tsMs) => {
+    if (obsSinceMs !== null && tsMs < obsSinceMs) return false;
+    if (obsUntilMs !== null && tsMs > obsUntilMs) return false;
+    return true;
+  };
+
   const byRoutine = new Map();
   for (const event of events) {
     const key = event.routine ?? 'unassigned';
@@ -683,7 +855,7 @@ export function detectAnomalies(events, options = {}) {
   }
 
   const anomalies = [];
-  const baselines = {};
+  const baselines = Object.create(null);
 
   for (const routine of Array.from(byRoutine.keys()).sort()) {
     const routineEvents = byRoutine.get(routine)
@@ -692,25 +864,34 @@ export function detectAnomalies(events, options = {}) {
 
     const tokenList = routineEvents.map((e) => e.totalTokens).sort((a, b) => a - b);
     const durationList = routineEvents.map((e) => e.durationMs).sort((a, b) => a - b);
-    const medianTokens = median(tokenList);
-    const medianDurationMs = median(durationList);
+    const overallMedianTokens = median(tokenList);
+    const overallMedianDurationMs = median(durationList);
 
-    baselines[routine] = {
+    setNullProtoProp(baselines, routine, {
       runs: routineEvents.length,
-      medianTokens,
+      medianTokens: overallMedianTokens,
       p95Tokens: percentile(tokenList, 95),
-      medianDurationMs,
+      medianDurationMs: overallMedianDurationMs,
       p95DurationMs: percentile(durationList, 95),
-    };
+    });
 
-    if (routineEvents.length >= minBaselineRuns) {
-      for (const event of routineEvents) {
+    // Compare each observed event strictly against its preceding routine history
+    const priorTokens = [];
+    const priorDurations = [];
+    for (const event of routineEvents) {
+      const tsMs = Date.parse(event.timestamp);
+      if (priorTokens.length >= minBaselineRuns && inObservationWindow(tsMs)) {
+        const sortedPriorTokens = priorTokens.slice().sort((a, b) => a - b);
+        const sortedPriorDurations = priorDurations.slice().sort((a, b) => a - b);
+        const baseMedianTokens = median(sortedPriorTokens);
+        const baseMedianDurationMs = median(sortedPriorDurations);
+
         if (
-          medianTokens > 0 &&
+          baseMedianTokens > 0 &&
           event.totalTokens >= minSpikeTokens &&
-          event.totalTokens >= medianTokens * tokenSpikeMultiplier
+          event.totalTokens >= baseMedianTokens * tokenSpikeMultiplier
         ) {
-          const ratio = Math.round((event.totalTokens / medianTokens) * 100) / 100;
+          const ratio = Math.round((event.totalTokens / baseMedianTokens) * 100) / 100;
           anomalies.push({
             type: 'token_spike',
             severity: ratio >= tokenSpikeMultiplier * 2 ? 'high' : 'medium',
@@ -718,18 +899,18 @@ export function detectAnomalies(events, options = {}) {
             eventId: event.eventId,
             timestamp: event.timestamp,
             observed: event.totalTokens,
-            baseline: medianTokens,
+            baseline: baseMedianTokens,
             ratio,
-            message: `Routine "${routine}" consumed ${event.totalTokens} tokens (${ratio}x baseline median ${medianTokens})`,
+            message: `Routine "${routine}" consumed ${event.totalTokens} tokens (${ratio}x preceding baseline median ${baseMedianTokens})`,
           });
         }
 
         if (
-          medianDurationMs > 0 &&
+          baseMedianDurationMs > 0 &&
           event.durationMs >= minSpikeDurationMs &&
-          event.durationMs >= medianDurationMs * durationSpikeMultiplier
+          event.durationMs >= baseMedianDurationMs * durationSpikeMultiplier
         ) {
-          const ratio = Math.round((event.durationMs / medianDurationMs) * 100) / 100;
+          const ratio = Math.round((event.durationMs / baseMedianDurationMs) * 100) / 100;
           anomalies.push({
             type: 'duration_spike',
             severity: ratio >= durationSpikeMultiplier * 2 ? 'high' : 'medium',
@@ -737,16 +918,24 @@ export function detectAnomalies(events, options = {}) {
             eventId: event.eventId,
             timestamp: event.timestamp,
             observed: event.durationMs,
-            baseline: medianDurationMs,
+            baseline: baseMedianDurationMs,
             ratio,
-            message: `Routine "${routine}" ran for ${event.durationMs}ms (${ratio}x baseline median ${medianDurationMs}ms)`,
+            message: `Routine "${routine}" ran for ${event.durationMs}ms (${ratio}x preceding baseline median ${baseMedianDurationMs}ms)`,
           });
         }
       }
+      priorTokens.push(event.totalTokens);
+      if (event.durationMs > 0) {
+        priorDurations.push(event.durationMs);
+      }
     }
 
-    // Sliding window detection for tight short-run loops
-    const shortRuns = routineEvents.filter((e) => e.durationMs <= loopMaxDurationMs);
+    // Observed events for bounded loop & error-burst checks
+    const observedEvents = routineEvents.filter((e) => inObservationWindow(Date.parse(e.timestamp)));
+    if (!observedEvents.length) continue;
+
+    // Sliding window detection for tight short-run loops (exclude unknown/0ms durations)
+    const shortRuns = observedEvents.filter((e) => e.durationMs > 0 && e.durationMs <= loopMaxDurationMs);
     let bestLoop = null;
     let left = 0;
     for (let right = 0; right < shortRuns.length; right += 1) {
@@ -781,19 +970,19 @@ export function detectAnomalies(events, options = {}) {
       });
     }
 
-    // Error burst detection
-    const errorCount = routineEvents.filter((e) => e.status !== 'ok').length;
-    const errorRatio = routineEvents.length ? errorCount / routineEvents.length : 0;
+    // Error burst detection within the observed window
+    const errorCount = observedEvents.filter((e) => e.status !== 'ok').length;
+    const errorRatio = errorCount / observedEvents.length;
     if (errorCount >= errorBurstMinErrors && errorRatio >= errorBurstMinRatio) {
       anomalies.push({
         type: 'error_burst',
         severity: errorRatio >= 0.8 ? 'high' : 'medium',
         routine,
-        timestamp: routineEvents[routineEvents.length - 1].timestamp,
+        timestamp: observedEvents[observedEvents.length - 1].timestamp,
         observed: errorCount,
-        totalRuns: routineEvents.length,
+        totalRuns: observedEvents.length,
         ratio: Math.round(errorRatio * 1000) / 1000,
-        message: `Routine "${routine}" had ${errorCount}/${routineEvents.length} non-ok runs (${Math.round(errorRatio * 100)}%)`,
+        message: `Routine "${routine}" had ${errorCount}/${observedEvents.length} non-ok runs (${Math.round(errorRatio * 100)}%)`,
       });
     }
   }
@@ -802,24 +991,30 @@ export function detectAnomalies(events, options = {}) {
 }
 
 /**
- * Builds a complete local usage report from a ledger file path.
+ * Builds a complete local usage report from a ledger file path, applying
+ * consistent observation window bounds across aggregation and anomaly detection.
  */
 export function buildUsageReport(filePath, options = {}) {
   const { events, stats } = readUsageLedger(filePath, options.readOptions ?? {});
+  const { nowMs, sinceMs, untilMs } = resolveObservationBounds(options);
+
   const aggregation = aggregateUsage(events, {
     bucketMs: options.bucketMs,
-    windowMs: options.windowMs,
-    since: options.since,
-    until: options.until,
-    now: options.now,
+    since: sinceMs,
+    until: untilMs,
+    now: nowMs,
     pricingTable: options.pricingTable ?? null,
   });
   const budgets = evaluateBudgets(aggregation, options.budgets ?? {});
-  const anomalyReport = detectAnomalies(events, options.anomalyOptions ?? {});
+  const anomalyReport = detectAnomalies(events, {
+    ...(options.anomalyOptions ?? {}),
+    observationSince: sinceMs,
+    observationUntil: untilMs,
+  });
 
   return {
     schemaVersion: SCHEMA_VERSION,
-    generatedAt: new Date(options.now ?? Date.now()).toISOString(),
+    generatedAt: new Date(nowMs).toISOString(),
     ledger: {
       filePath: path.resolve(filePath),
       ...stats,
