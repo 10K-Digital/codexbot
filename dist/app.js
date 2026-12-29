@@ -84,6 +84,7 @@ function selectAgent(id){
 }
 const orgUI=setupConversationOrganization({api,el,button,icon,t,toast,openDialog,closeDialog:()=>$('#dialog').close(),refresh,getState:()=>state,onStateChange:()=>{navKey='';nav();}});
 $('#agents').addEventListener('keydown',e=>orgUI.handleNavKeydown(e,$('#agents')));
+$('#sidebar').addEventListener('keydown',e=>{if(e.key==='Escape'&&orgUI.getViewState().batchMode){e.preventDefault();orgUI.toggleBatchMode(false);}});
 function addAttention(button,id,includeThreads=false){const {unread,approvals,tasks,total}=attention(state,id,seen,includeThreads);if(!total)return;const label=[unread?t('{count} respostas novas',{count:unread}):'',approvals+tasks?t('{count} pendências para você',{count:approvals+tasks}):''].filter(Boolean).join(' · ');const badge=el('span',{class:'unread-count'+(approvals+tasks?' needs-approval':''),'aria-label':label,title:label},total>99?'99+':String(total));button.append(badge);button.setAttribute('aria-label',(button.getAttribute('aria-label')||button.textContent)+' · '+label);}
 function nav(){
  const query=$('#agent-search').value.trim().toLocaleLowerCase(locale());
@@ -91,19 +92,24 @@ function nav(){
  const viewState=orgUI.getViewState();
  const key=JSON.stringify([selected,query,viewState.view,viewState.folderId,viewState.batchMode,[...viewState.selectedIds],org,state.agents,state.channels,state.messageThreads,state.jobs.map(j=>[j.id,j.agentId,j.status]),state.messages.map(m=>[m.agentId,m.conversationId,m.id,m.streaming,m.superseded,!!m.card?.response]),state.approvals,seen]);if(key===navKey)return;navKey=key;
  const items=buildConversationItems(state,org);
+ const visible=filterAndSortConversations(items,{query,view:viewState.view,folderId:viewState.folderId,locale:locale()});
  const orgBar=$('#conversation-org-bar');
- if(orgBar)orgUI.renderControls(orgBar,items,org);
+ if(orgBar)orgUI.renderControls(orgBar,items,org,visible.map(i=>i.id));
  const activeView=orgUI.getViewState();
- const visible=filterAndSortConversations(items,{query,view:activeView.view,folderId:activeView.folderId,locale:locale()});
  const folderById=new Map(org.folders.map(f=>[f.id,f.name]));
- const wrap=$('#agents');const scroll=wrap.scrollTop,next=[];
- const threadsHeadingNeeded=visible.some(item=>item.kind==='thread')&&visible.some(item=>item.kind!=='thread');
+ const wrap=$('#agents');
+ const activeEl=document.activeElement;
+ const prevFocus=activeEl&&wrap.contains(activeEl)?{convId:activeEl.closest('[data-conv-id]')?.dataset.convId||'',role:activeEl.dataset?.focusRole||'main'}:null;
+ const scroll=wrap.scrollTop,next=[];
+ const threadsHeadingNeeded=visible.some(item=>item.kind==='thread'&&!item.pinned)&&visible.some(item=>item.kind!=='thread'&&!item.pinned);
  let renderedThreadsHeading=false;
  for(const item of visible){
-  if(item.kind==='thread'&&threadsHeadingNeeded&&!renderedThreadsHeading){renderedThreadsHeading=true;next.push(el('h3',{class:'thread-nav-heading'},t('Threads · conversas separadas')));}
+  if(item.kind==='thread'&&!item.pinned&&threadsHeadingNeeded&&!renderedThreadsHeading){renderedThreadsHeading=true;next.push(el('h3',{class:'thread-nav-heading'},t('Threads · conversas separadas')));}
   const row=el('div',{class:'conv-row'+(item.pinned?' is-pinned':'')+(item.archived?' is-archived':'')+(activeView.batchMode&&activeView.selectedIds.has(item.id)?' is-selected':'')});
+  row.dataset.convId=item.id;
   if(activeView.batchMode){
    const check=el('input',{type:'checkbox',class:'conv-batch-check','aria-label':t('Selecionar {name}',{name:item.name})});
+   check.dataset.focusRole='check';
    check.checked=activeView.selectedIds.has(item.id);
    check.onchange=()=>orgUI.toggleBatchSelection(item.id);
    row.append(check);
@@ -140,15 +146,19 @@ function nav(){
    labels.append(el('small',{},owner+(item.folderId&&activeView.view!=='folder'&&folderById.has(item.folderId)?' · '+folderById.get(item.folderId):'')),el('span',{class:'agent-name'},thread.title||t('Thread')));
    b.append(icon('reply'),labels);b.title=thread.title;b.setAttribute('aria-label',t('Thread de {name}: {title}',{name:owner,title:thread.title}));if(selected===thread.id)b.setAttribute('aria-current','page');addAttention(b,thread.id);
   }
+  b.dataset.focusRole='main';
   if(item.pinned)b.append(el('span',{class:'conv-pin-badge',title:t('Fixada'),'aria-label':t('Fixada')},'★'));
   row.append(b);
   if(!activeView.batchMode){
    const actions=el('div',{class:'conv-actions'});
    const pinBtn=button('',()=>orgUI.togglePin(item.id,item.pinned),'conv-action-btn'+(item.pinned?' active':''));
+   pinBtn.dataset.focusRole='pin';
    pinBtn.append(icon('pin'));pinBtn.title=t(item.pinned?'Desafixar conversa':'Fixar conversa');pinBtn.setAttribute('aria-label',t(item.pinned?'Desafixar {name}':'Fixar {name}',{name:item.name}));
    const moveBtn=button('',()=>orgUI.openMoveConversationDialog(item.id,item.folderId),'conv-action-btn');
+   moveBtn.dataset.focusRole='move';
    moveBtn.append(icon('folder'));moveBtn.title=t('Mover para pasta');moveBtn.setAttribute('aria-label',t('Mover {name} para pasta',{name:item.name}));
    const archiveBtn=button('',()=>orgUI.toggleArchive(item.id,item.archived),'conv-action-btn');
+   archiveBtn.dataset.focusRole='archive';
    archiveBtn.append(icon(item.archived?'restore':'archive'));archiveBtn.title=t(item.archived?'Restaurar conversa':'Arquivar conversa');archiveBtn.setAttribute('aria-label',t(item.archived?'Restaurar {name}':'Arquivar {name}',{name:item.name}));
    actions.append(pinBtn,moveBtn,archiveBtn);
    row.append(actions);
@@ -161,6 +171,10 @@ function nav(){
   next.push(el('p',{class:'empty'},emptyText));
  }
  wrap.replaceChildren(...next);wrap.scrollTop=scroll;
+ if(prevFocus?.convId){
+  const match=wrap.querySelector(`[data-conv-id="${CSS.escape(prevFocus.convId)}"] [data-focus-role="${CSS.escape(prevFocus.role)}"]`)||wrap.querySelector(`[data-conv-id="${CSS.escape(prevFocus.convId)}"] .agent-button`);
+  match?.focus();
+ }
 }
 function setTab(next){if(!tabMemory.set(selected,next))return;tab=next;all('[data-tab]').forEach(b=>{b.setAttribute('aria-selected',String(b.dataset.tab===tab));b.tabIndex=b.dataset.tab===tab?0:-1;});for(const name of ['chat','skills','routines','activity','computer'])$('#'+name).hidden=name!==tab;lastRender='';panelKey='';renderPanel();}
 const computerTab=el('button',{id:'tab-computer','aria-controls':'computer',role:'tab','data-tab':'computer','aria-selected':'false',tabindex:'-1'},t('Navegador'));$('.tabs').append(computerTab);const computer=el('section',{id:'computer','aria-labelledby':'tab-computer',class:'panel scroll-panel',hidden:'',role:'tabpanel'});$('#main').append(computer);

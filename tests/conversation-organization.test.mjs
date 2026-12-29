@@ -19,8 +19,9 @@ import {
 } from '../dist/conversation-organization.mjs';
 
 test('normalizeOrganization handles missing, legacy, and malformed data compatibly',()=>{
- assert.deepEqual(normalizeOrganization(undefined),{version:1,folders:[],conversations:{}});
- assert.deepEqual(normalizeOrganization(null),{version:1,folders:[],conversations:{}});
+ const empty=Object.create(null);
+ assert.deepEqual(normalizeOrganization(undefined),{version:1,folders:[],conversations:empty});
+ assert.deepEqual(normalizeOrganization(null),{version:1,folders:[],conversations:empty});
  const normalized=normalizeOrganization({
   folders:[
    {id:'f1',name:'  Projetos  '},
@@ -244,4 +245,91 @@ test('HTTP integration persists conversation organization across server lifecycl
  // Verify persisted on disk
  const persistedState=JSON.parse(fs.readFileSync(path.join(root,'.runtime/state.json'),'utf8'));
  assert.equal(persistedState.conversationOrganization.conversations['general-manager'].pinned,true);
+});
+
+test('backend rejects prototype keys, non-boolean flags, and enforces folder/batch limits',()=>{
+ const known=new Set(['general-manager']);
+ const rawWithProto=JSON.parse('{"folders":[],"conversations":{"__proto__":{"pinned":true},"constructor":{"archived":true},"general-manager":{"pinned":true},"deleted-agent":{"pinned":true}}}');
+ const normalized=normalizeOrganization(rawWithProto,{hasConversation:id=>known.has(id)});
+ assert.equal(Object.getPrototypeOf(normalized.conversations),null);
+ assert.equal(Object.keys(normalized.conversations).length,1);
+ assert.equal(normalized.conversations['general-manager'].pinned,true);
+
+ const state={};
+ const org=createConversationOrganization({state,persist:()=>{},hasConversation:id=>known.has(id)});
+ assert.throws(()=>org.handleAction({action:'pin',conversationIds:['__proto__'],pinned:true}),/Conversa desconhecida/);
+ assert.throws(()=>org.handleAction({action:'pin',conversationIds:['general-manager'],pinned:'false'}),/booleano/);
+ assert.throws(()=>org.handleAction({action:'archive',conversationIds:['general-manager'],archived:'false'}),/booleano/);
+
+ // Enforce 100 folders limit
+ for(let i=0;i<100;i++)org.createFolder(`Pasta ${i+1}`);
+ assert.throws(()=>org.createFolder('Pasta 101'),/Limite de 100 pastas/);
+
+ // Enforce 200 batch size limit
+ const manyIds=Array.from({length:201},(_,i)=>`conv-${i}`);
+ assert.throws(()=>org.moveConversations({conversationIds:manyIds,folderId:null}),/no máximo 200 conversas/);
+
+ // Orphan conversation entries are excluded from publicState when conversation is deleted
+ org.setPinned({conversationIds:['general-manager'],pinned:true});
+ assert.equal(org.publicState().conversations['general-manager'].pinned,true);
+ known.delete('general-manager');
+ assert.equal(org.publicState().conversations['general-manager'],undefined);
+});
+
+test('HTTP endpoint enforces authentication and rejects unknown conversations',async t=>{
+ const source=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'codexbot-org-auth-'));
+ let child;
+ t.after(async()=>{
+  if(child&&child.exitCode===null&&child.signalCode===null){
+   const exited=new Promise(r=>child.once('exit',r));
+   child.kill('SIGTERM');
+   await exited;
+  }
+  fs.rmSync(root,{recursive:true,force:true});
+ });
+ for(const name of fs.readdirSync(source).filter(n=>n.endsWith('.mjs'))){
+  fs.copyFileSync(path.join(source,name),path.join(root,name));
+ }
+ for(const name of ['dist','builtin-skills']){
+  fs.cpSync(path.join(source,name),path.join(root,name),{recursive:true});
+ }
+ fs.symlinkSync(path.join(source,'node_modules'),path.join(root,'node_modules'),'dir');
+ const fake=path.join(root,'fake-codex.cjs');
+ fs.writeFileSync(fake,`#!${process.execPath}\nconst rl=require('readline').createInterface({input:process.stdin});rl.on('line',line=>{const x=JSON.parse(line);if(!x.id||!x.method)return;process.stdout.write(JSON.stringify({id:x.id,result:{}})+'\\n');});`,{mode:0o700});
+ const listener=net.createServer();
+ await new Promise(r=>listener.listen(0,'127.0.0.1',r));
+ const port=listener.address().port;
+ await new Promise(r=>listener.close(r));
+ child=spawn(process.execPath,[path.join(root,'server.mjs')],{
+  env:{...process.env,EQUIPE_CODEX:fake,CODEXBOT_PORT:String(port)},
+  stdio:'ignore'
+ });
+ let token;
+ for(let i=0;i<100;i++){
+  try{
+   token=fs.readFileSync(path.join(root,'.runtime/device-token'),'utf8').trim();
+   const r=await fetch('http://127.0.0.1:'+port+'/health');
+   if(r.ok)break;
+  }catch{await delay(30);}
+ }
+ assert.ok(token);
+
+ // 401 without token
+ const unauthGet=await fetch('http://127.0.0.1:'+port+'/api/conversation-organization');
+ assert.equal(unauthGet.status,401);
+ const unauthPost=await fetch('http://127.0.0.1:'+port+'/api/conversation-organization',{
+  method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({action:'create-folder',name:'Teste'})
+ });
+ assert.equal(unauthPost.status,401);
+
+ // 400 on unknown conversationIds
+ const badMove=await fetch('http://127.0.0.1:'+port+'/api/conversation-organization',{
+  method:'POST',
+  headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+  body:JSON.stringify({action:'move',conversationIds:['non-existent'],folderId:null})
+ });
+ assert.equal(badMove.status,400);
 });

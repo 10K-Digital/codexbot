@@ -154,6 +154,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
  let view=saved.view;
  let folderId=saved.folderId;
  let batchMode=false;
+ let lastControlsKey='';
  const selectedIds=new Set();
 
  function persistView(){
@@ -182,6 +183,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
  function setView(nextView,nextFolderId=null){
   view=nextView;
   folderId=nextView==='folder'?nextFolderId:null;
+  selectedIds.clear();
   notify();
  }
 
@@ -310,10 +312,17 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
   };
  }
 
- function renderControls(container,items,organization){
+ function renderControls(container,items,organization,visibleIds=items.map(i=>i.id)){
   reconcileView(organization);
-  syncBatchSelection(selectedIds,items.map(i=>i.id));
+  syncBatchSelection(selectedIds,visibleIds);
   const summary=summarizeOrganization(items,organization);
+  const controlsKey=JSON.stringify([view,folderId,batchMode,[...selectedIds].sort(),summary,organization.folders.map(f=>[f.id,f.name])]);
+  if(controlsKey===lastControlsKey&&container.childElementCount>0)return;
+  lastControlsKey=controlsKey;
+
+  const activeEl=document.activeElement;
+  const activeFocusKey=activeEl&&container.contains(activeEl)?activeEl.dataset?.orgFocus||'':'';
+
   const wrap=el('div',{class:'org-controls'});
 
   const tabs=el('div',{class:'org-tabs',role:'tablist','aria-label':t('Filtros de conversas')});
@@ -325,6 +334,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
   for(const def of tabDefs){
    const active=view===def.id;
    const tabBtn=button('',()=>setView(def.id),'org-tab'+(active?' active':''));
+   tabBtn.dataset.orgFocus='tab-'+def.id;
    tabBtn.setAttribute('role','tab');
    tabBtn.setAttribute('aria-selected',String(active));
    tabBtn.append(el('span',{},def.label));
@@ -332,6 +342,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
    tabs.append(tabBtn);
   }
   const batchBtn=button(batchMode?t('Concluir'):t('Organizar'),()=>toggleBatchMode(),'org-batch-toggle'+(batchMode?' active':''));
+  batchBtn.dataset.orgFocus='batch-toggle';
   batchBtn.setAttribute('aria-pressed',String(batchMode));
   tabs.append(batchBtn);
   wireHorizontalKeys(tabs);
@@ -340,12 +351,14 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
   if(view!=='archived'){
    const foldersBar=el('div',{class:'org-folders',role:'toolbar','aria-label':t('Pastas de conversas')});
    const allFoldersBtn=button(t('Geral'),()=>setView('all'),'org-folder-chip'+(view==='all'?' active':''));
+   allFoldersBtn.dataset.orgFocus='folder-all';
    allFoldersBtn.setAttribute('aria-pressed',String(view==='all'));
    foldersBar.append(allFoldersBtn);
 
    if(organization.folders.length>0){
     const unfiledActive=view==='folder'&&folderId===UNFILED_FOLDER_ID;
     const unfiledBtn=button('',()=>setView('folder',UNFILED_FOLDER_ID),'org-folder-chip'+(unfiledActive?' active':''));
+    unfiledBtn.dataset.orgFocus='folder-unfiled';
     unfiledBtn.setAttribute('aria-pressed',String(unfiledActive));
     unfiledBtn.append(el('span',{},t('Sem pasta')),el('span',{class:'org-count'},String(summary.unfiledCount)));
     foldersBar.append(unfiledBtn);
@@ -355,13 +368,16 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
     const active=view==='folder'&&folderId===folder.id;
     const chipWrap=el('div',{class:'org-folder-item'+(active?' active':'')});
     const chipBtn=button('',()=>setView('folder',folder.id),'org-folder-chip'+(active?' active':''));
+    chipBtn.dataset.orgFocus='folder-'+folder.id;
     chipBtn.setAttribute('aria-pressed',String(active));
     chipBtn.append(el('span',{class:'org-folder-name'},folder.name),el('span',{class:'org-count'},String(summary.folderCounts[folder.id]||0)));
     const renameBtn=button('',()=>openRenameFolderDialog(folder),'org-folder-action');
+    renameBtn.dataset.orgFocus='folder-rename-'+folder.id;
     renameBtn.append(icon('edit'));
     renameBtn.title=t('Renomear pasta');
     renameBtn.setAttribute('aria-label',t('Renomear pasta {name}',{name:folder.name}));
     const deleteBtn=button('',()=>openDeleteFolderDialog(folder),'org-folder-action');
+    deleteBtn.dataset.orgFocus='folder-delete-'+folder.id;
     deleteBtn.append(icon('trash'));
     deleteBtn.title=t('Excluir pasta');
     deleteBtn.setAttribute('aria-label',t('Excluir pasta {name}',{name:folder.name}));
@@ -370,6 +386,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
    }
 
    const addFolderBtn=button('',openCreateFolderDialog,'org-folder-add');
+   addFolderBtn.dataset.orgFocus='folder-add';
    addFolderBtn.append(icon('plus'),el('span',{},t('Pasta')));
    addFolderBtn.setAttribute('aria-label',t('Criar nova pasta'));
    foldersBar.append(addFolderBtn);
@@ -381,6 +398,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
    const batchBar=el('div',{class:'org-batch-bar',role:'region','aria-label':t('Ações em lote')});
    const countLabel=el('span',{class:'org-batch-count'},selectedIds.size?t('{count} selecionadas',{count:selectedIds.size}):t('Selecione conversas'));
    const moveSelect=el('select',{'aria-label':t('Pasta de destino para mover em lote')});
+   moveSelect.dataset.orgFocus='batch-select';
    moveSelect.append(el('option',{value:''},t('Sem pasta (geral)')));
    for(const folder of organization.folders)moveSelect.append(el('option',{value:folder.id},folder.name));
    const moveBtn=button(t('Mover'),async()=>{
@@ -388,6 +406,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
     await runAction({action:'move',conversationIds:[...selectedIds],folderId:moveSelect.value||null},t('Conversas movidas.'));
     clearBatchSelection();
    },'org-batch-action');
+   moveBtn.dataset.orgFocus='batch-move';
    moveBtn.disabled=!selectedIds.size;
 
    const pinBtn=button(view==='pinned'?t('Desafixar'):t('Fixar'),async()=>{
@@ -395,6 +414,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
     await runAction({action:'pin',conversationIds:[...selectedIds],pinned:view!=='pinned'},view==='pinned'?t('Conversas desafixadas.'):t('Conversas fixadas.'));
     clearBatchSelection();
    },'org-batch-action');
+   pinBtn.dataset.orgFocus='batch-pin';
    pinBtn.disabled=!selectedIds.size;
 
    const archiveBtn=button(view==='archived'?t('Restaurar'):t('Arquivar'),async()=>{
@@ -402,6 +422,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
     await runAction({action:'archive',conversationIds:[...selectedIds],archived:view!=='archived'},view==='archived'?t('Conversas restauradas.'):t('Conversas arquivadas.'));
     clearBatchSelection();
    },'org-batch-action');
+   archiveBtn.dataset.orgFocus='batch-archive';
    archiveBtn.disabled=!selectedIds.size;
 
    batchBar.append(countLabel,moveSelect,moveBtn,pinBtn,archiveBtn);
@@ -409,6 +430,10 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
   }
 
   container.replaceChildren(wrap);
+  if(activeFocusKey){
+   const nextTarget=container.querySelector(`[data-org-focus="${CSS.escape(activeFocusKey)}"]`);
+   if(nextTarget&&!nextTarget.disabled)nextTarget.focus();
+  }
  }
 
  function handleNavKeydown(e,navElement){
@@ -418,11 +443,17 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
    return;
   }
   if(!['ArrowDown','ArrowUp','Home','End'].includes(e.key))return;
-  const rows=[...navElement.querySelectorAll('.agent-button')];
+  const rows=[...navElement.querySelectorAll('.conv-row')];
   if(!rows.length)return;
-  const current=rows.findIndex(r=>r===document.activeElement||r.contains(document.activeElement));
+  const activeEl=document.activeElement;
+  const current=rows.findIndex(r=>r===activeEl||r.contains(activeEl));
   const next=nextKeyboardIndex(current,e.key,rows.length);
-  if(next>=0){e.preventDefault();rows[next].focus();}
+  if(next>=0){
+   e.preventDefault();
+   const preferCheck=batchMode&&activeEl?.classList?.contains('conv-batch-check');
+   const target=preferCheck?rows[next].querySelector('.conv-batch-check'):rows[next].querySelector('.agent-button');
+   target?.focus();
+  }
  }
 
  return {

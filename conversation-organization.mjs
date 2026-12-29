@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 const MAX_FOLDERS=100;
 const MAX_FOLDER_NAME_LENGTH=60;
 const MAX_BATCH_SIZE=200;
+const FORBIDDEN_KEYS=new Set(['__proto__','constructor','prototype']);
 
 function nowIso(){return new Date().toISOString();}
 
@@ -14,7 +15,7 @@ function cleanFolderName(raw){
  return name;
 }
 
-export function normalizeOrganization(raw){
+export function normalizeOrganization(raw,{hasConversation}={}){
  const folders=[];
  const folderIds=new Set();
  const seenNames=new Set();
@@ -22,7 +23,7 @@ export function normalizeOrganization(raw){
   for(const item of raw.folders){
    if(!item||typeof item!=='object')continue;
    const id=typeof item.id==='string'?item.id.trim():'';
-   if(!id||folderIds.has(id))continue;
+   if(!id||FORBIDDEN_KEYS.has(id)||folderIds.has(id))continue;
    let name='';
    try{name=cleanFolderName(item.name);}catch{continue;}
    const key=name.toLocaleLowerCase('pt-BR');
@@ -38,13 +39,14 @@ export function normalizeOrganization(raw){
    if(folders.length>=MAX_FOLDERS)break;
   }
  }
- const conversations={};
+ const conversations=Object.create(null);
  if(raw?.conversations&&typeof raw.conversations==='object'&&!Array.isArray(raw.conversations)){
   for(const [conversationId,entry]of Object.entries(raw.conversations)){
-   if(!conversationId||typeof entry!=='object'||!entry)continue;
+   if(!conversationId||FORBIDDEN_KEYS.has(conversationId)||typeof entry!=='object'||!entry)continue;
+   if(typeof hasConversation==='function'&&!hasConversation(conversationId))continue;
    const folderId=typeof entry.folderId==='string'&&folderIds.has(entry.folderId)?entry.folderId:null;
-   const pinned=Boolean(entry.pinned);
-   const archived=Boolean(entry.archived);
+   const pinned=entry.pinned===true;
+   const archived=entry.archived===true;
    if(!folderId&&!pinned&&!archived)continue;
    conversations[conversationId]={
     folderId,
@@ -68,28 +70,34 @@ function normalizeConversationIds(input){
 }
 
 export function createConversationOrganization({state,persist,hasConversation}){
- state.conversationOrganization=normalizeOrganization(state.conversationOrganization);
+ state.conversationOrganization=normalizeOrganization(state.conversationOrganization,{hasConversation});
 
  function org(){
   if(!state.conversationOrganization||typeof state.conversationOrganization!=='object'){
-   state.conversationOrganization=normalizeOrganization(null);
+   state.conversationOrganization=normalizeOrganization(null,{hasConversation});
   }
   return state.conversationOrganization;
  }
 
  function ensureKnownConversations(ids){
-  if(typeof hasConversation!=='function')return;
   for(const id of ids){
-   if(!hasConversation(id))throw Error('Conversa desconhecida.');
+   if(FORBIDDEN_KEYS.has(id))throw Error('Conversa desconhecida.');
+   if(typeof hasConversation==='function'&&!hasConversation(id))throw Error('Conversa desconhecida.');
   }
  }
 
  function publicState(){
   const current=org();
+  const conversations={};
+  for(const [id,entry]of Object.entries(current.conversations)){
+   if(FORBIDDEN_KEYS.has(id))continue;
+   if(typeof hasConversation==='function'&&!hasConversation(id))continue;
+   conversations[id]={...entry};
+  }
   return {
    version:1,
    folders:current.folders.map(f=>({...f})),
-   conversations:Object.fromEntries(Object.entries(current.conversations).map(([id,entry])=>[id,{...entry}]))
+   conversations
   };
  }
 
@@ -170,9 +178,10 @@ export function createConversationOrganization({state,persist,hasConversation}){
 
  function setPinned(input){
   const current=org();
+  if(typeof input?.pinned!=='boolean')throw Error('Informe um valor booleano para fixar.');
   const ids=normalizeConversationIds(input||{});
   ensureKnownConversations(ids);
-  const pinned=Boolean(input?.pinned);
+  const pinned=input.pinned;
   const timestamp=nowIso();
   for(const id of ids){
    const prev=current.conversations[id]||{folderId:null,pinned:false,pinnedAt:null,archived:false,archivedAt:null,updatedAt:timestamp};
@@ -190,9 +199,10 @@ export function createConversationOrganization({state,persist,hasConversation}){
 
  function setArchived(input){
   const current=org();
+  if(typeof input?.archived!=='boolean')throw Error('Informe um valor booleano para arquivar.');
   const ids=normalizeConversationIds(input||{});
   ensureKnownConversations(ids);
-  const archived=Boolean(input?.archived);
+  const archived=input.archived;
   const timestamp=nowIso();
   for(const id of ids){
    const prev=current.conversations[id]||{folderId:null,pinned:false,pinnedAt:null,archived:false,archivedAt:null,updatedAt:timestamp};
