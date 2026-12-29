@@ -18,13 +18,13 @@ const SECRET_PATTERNS = [
   /(?<![A-Za-z0-9_-])(AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])((?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
-  /([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s:@/]{1,128}):([^\s@/]{1,256})@/gi,
+  /([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s:@/]{1,128}):([^\s@/]+)@/gi,
   /(#device=)([a-f0-9]{32,})/gi,
   /(equipe_files=)([^;\s]+)/gi,
   // JSON / quoted key-value pairs with quoted values (may contain spaces)
-  /(?<![A-Za-z0-9_.-])((?:"|')?[A-Za-z0-9_.-]{0,40}(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token)[A-Za-z0-9_.-]{0,40}(?:"|')?)(\s*[:=]\s*)(["'])(?!\[REDACTED\])([^"'\r\n]{4,256})\3/gi,
+  /(?<![A-Za-z0-9_.-])((?:"|')?(?=[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token))[A-Za-z0-9_.-]+(?:"|')?)(\s*[:=]\s*)(["'])(?!\[REDACTED\])([^"'\r\n]{4,})\3/gi,
   // Unquoted key-value pairs (e.g. .env lines like GITHUB_TOKEN=abc123)
-  /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,40}(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token)[A-Za-z0-9_.-]{0,40})(\s*[:=]\s*)(?!\[REDACTED\])([^\s"',;}\])]{6,256})/gi,
+  /(?<![A-Za-z0-9_.-])((?=[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token))[A-Za-z0-9_.-]+)(\s*[:=]\s*)(?!\[REDACTED\])([^\s"',;}\])]{6,})/gi,
 ];
 
 const SENSITIVE_PATH_PATTERNS = [

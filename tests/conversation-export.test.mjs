@@ -319,14 +319,36 @@ test('UI wiring, client A2A filtering, and i18n translations are in place', () =
 });
 
 test('secret redaction runs in linear time on large non-whitespace inputs and avoids double redaction', () => {
-  const bigBlob = 'A'.repeat(100_000);
-  const start = performance.now();
-  const out = redactSecretsInText(bigBlob, { count: 0 });
-  const elapsedMs = performance.now() - start;
-  assert.equal(out.length, 100_000);
-  assert.ok(elapsedMs < 250, `Expected linear-time redaction (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+  for (const bigBlob of ['A'.repeat(100_000), 'token'.repeat(20_000)]) {
+    const start = performance.now();
+    const out = redactSecretsInText(bigBlob, { count: 0 });
+    const elapsedMs = performance.now() - start;
+    assert.equal(out.length, bigBlob.length);
+    assert.ok(elapsedMs < 250, `Expected linear-time redaction (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+  }
 
   const envLine = `ANTHROPIC_API_KEY=${['sk', 'ant', '1234567890abcdef1234'].join('-')}`;
   assert.equal(redactSecretsInText(envLine, { count: 0 }), 'ANTHROPIC_API_KEY=[REDACTED]');
   assert.equal(scrubLocalPaths(`Use \`${'/'}Users${'/'}alice/app\``), 'Use `[local-path]`');
+});
+
+test('redacts long secret values (>256 chars) completely and handles long key prefixes (>40 chars)', () => {
+  const longSecret = `${'x'.repeat(300)}TAILMARKER999`;
+  assert.equal(redactSecretsInText(`token=${longSecret}`, { count: 0 }), 'token=[REDACTED]');
+  assert.equal(redactSecretsInText(`{"token":"${longSecret}"}`, { count: 0 }), '{"token":"[REDACTED]"}');
+  assert.equal(
+    redactSecretsInText(`https://alice:${longSecret}@example.com/api`, { count: 0 }),
+    'https://[REDACTED]@example.com/api'
+  );
+
+  const longPrefix = 'ORG_PLATFORM_PRODUCTION_SERVICE_INTEGRATION_V2_API_TOKEN';
+  assert.ok(longPrefix.indexOf('API_TOKEN') > 40);
+  assert.equal(
+    redactSecretsInText(`${longPrefix}=fakesecretvalue123`, { count: 0 }),
+    `${longPrefix}=[REDACTED]`
+  );
+  assert.equal(
+    redactSecretsInText(`{"${longPrefix.toLowerCase()}": "fakesecretvalue123"}`, { count: 0 }),
+    `{"${longPrefix.toLowerCase()}": "[REDACTED]"}`
+  );
 });
