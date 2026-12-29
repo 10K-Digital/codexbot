@@ -4,6 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {installationPlan,assertIdle,fileState,assertLiveIdle,assertPortFree,backupInstallation} from './install-safety.mjs';
+import {redactText} from '../secret-redaction.mjs';
 const source=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const run=(command,args,options={})=>{const r=spawnSync(command,args,{cwd:source,stdio:'inherit',...options});if(r.error||r.status!==0)throw Error(`Command failed: ${path.basename(command)} ${args[0]||''}`);return r;};
@@ -68,7 +69,7 @@ try{
   if(restored.status!==0)console.error('Previous files were preserved, but the service needs manual restart.');
  }
  if(installStarted)console.error('Current files and state were kept. Inspect the service before recovery; no history was reset or automatically replayed.');
- console.error('Installation stopped: '+error.message);
+ console.error('Installation stopped: '+redactText(error?.message||String(error)));
  if(backedUp)console.error('Backup and recovery files: '+backup);
  process.exitCode=1;
 }finally{fs.rmdirSync(lock);}
