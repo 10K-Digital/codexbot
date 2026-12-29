@@ -702,8 +702,16 @@ export function compactContext(messages, options = {}) {
     const totalOverhead = overheads.reduce((sum, v) => sum + v, 0);
     if (totalOverhead > availableForMembers) return false;
 
+    const canDedupFlags = unit.members.map(
+      (member) =>
+        member.dedupTargetOrder !== null &&
+        (selectedOrders.has(member.dedupTargetOrder) ||
+          unit.members.some((m) => m.order === member.dedupTargetOrder))
+    );
+
     const fullSizes = unit.members.map((m, i) => {
-      const escapedLen = JSON.stringify(toSafeText(m.msg.text).slice(0, limits.perMessage)).length - 2;
+      const effectiveText = canDedupFlags[i] ? m.dedupText : toSafeText(m.msg.text);
+      const escapedLen = JSON.stringify(effectiveText.slice(0, limits.perMessage)).length - 2;
       return overheads[i] + escapedLen;
     });
 
@@ -744,10 +752,7 @@ export function compactContext(messages, options = {}) {
           : maxAllowedForMember;
 
       // Only use dedup stub if the target full output is already selected (or in this same unit).
-      const canDedup =
-        member.dedupTargetOrder !== null &&
-        (selectedOrders.has(member.dedupTargetOrder) ||
-          unit.members.some((m) => m.order === member.dedupTargetOrder));
+      const canDedup = canDedupFlags[idx];
 
       const rendered = serializeEntry(
         member.msg,

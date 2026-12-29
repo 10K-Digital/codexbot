@@ -119,6 +119,9 @@ test('compactContext allows pinned decisions to use general budget when reserved
   const longDecision = compactContext([{ id: 'd2', role: 'user', text: longDecisionText }], {
     limits: { characters: 500 },
   });
+  assert.equal(longDecision.included, 1);
+  assert.ok(longDecision.text.includes(longDecisionText), 'decision should fit untruncated');
+
   // M3: Decision with 90 quotes in 500-char budget fits untruncated (accounting for JSON escaping).
   const quotedDecisionText = 'Decision: ' + '"'.repeat(90);
   const quotedDecision = compactContext([{ id: 'd3', role: 'user', text: quotedDecisionText }], {
@@ -336,6 +339,9 @@ test('compactContext validates tool pair completeness and shares budget across p
   assert.equal(tightPair.diagnostics.preservedToolPairs, 1);
   assert.ok(tightPair.text.includes('"id":"tc-long"'));
   assert.ok(tightPair.text.includes('"id":"tr-ok"'));
+  assert.ok(tightPair.text.includes('"text":"ok"'), 'tool result text must not be emptied');
+  assert.ok(tightPair.text.length <= 360);
+
   // M1: Mixed role:'tool_call' with toolCallId:'a' and toolResultOf:'b' cannot self-satisfy 'a'.
   const selfSatisfy = compactContext([
     { id: 'c-b', role: 'tool_call', toolCallId: 'b', text: 'call b' },
