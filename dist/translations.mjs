@@ -1465,7 +1465,7 @@ Object.assign(messages,{'Com a tela focada: Ctrl/Cmd+C para copiar, Ctrl/Cmd+V p
 
 Object.assign(messages,{
   "Exportar conversas":{"en":"Export conversations","es":"Exportar conversaciones"},
-  "Exportação local: o arquivo é gerado e baixado diretamente no seu navegador, sem envio externo.":{"en":"Local export: the file is generated and downloaded directly in your browser, with no external upload.","es":"Exportación local: el archivo se genera y descarga directamente en tu navegador, sin envío externo."},
+  "Exportação local: o arquivo é gerado no seu Mac e baixado para este dispositivo, sem envio a terceiros.":{"en":"Local export: the file is generated on your Mac and downloaded to this device, with no third-party upload.","es":"Exportación local: el archivo se genera en tu Mac y se descarga en este dispositivo, sin envío a terceros."},
   "Conversas para exportar":{"en":"Conversations to export","es":"Conversaciones para exportar"},
   "Apenas atual":{"en":"Current only","es":"Solo actual"},
   "Selecionar todas":{"en":"Select all","es":"Seleccionar todas"},
@@ -1480,7 +1480,7 @@ Object.assign(messages,{
   "Opções":{"en":"Options","es":"Opciones"},
   "Ocultar segredos e credenciais (recomendado)":{"en":"Hide secrets and credentials (recommended)","es":"Ocultar secretos y credenciales (recomendado)"},
   "Incluir anexos (metadados)":{"en":"Include attachments (metadata)","es":"Incluir adjuntos (metadatos)"},
-  "Incluir saídas de ferramentas e delegações":{"en":"Include tool outputs and delegations","es":"Incluir salidas de herramientas y delegaciones"},
+  "Incluir mensagens de sistema, cards e delegações":{"en":"Include system messages, cards, and delegations","es":"Incluir mensajes del sistema, tarjetas y delegaciones"},
   "Prévia da exportação":{"en":"Export preview","es":"Vista previa de la exportación"},
   "Gerando prévia…":{"en":"Generating preview…","es":"Generando vista previa…"},
   "Atualizar prévia":{"en":"Refresh preview","es":"Actualizar vista previa"},
@@ -1498,5 +1498,8 @@ Object.assign(messages,{
   "Canal":{"en":"Channel","es":"Canal"},
   "Thread":{"en":"Thread","es":"Hilo"},
   "Você":{"en":"You","es":"Tú"},
-  "Assistente":{"en":"Assistant","es":"Asistente"}
+  "Assistente":{"en":"Assistant","es":"Asistente"},
+  "Conversa desconhecida.":{"en":"Unknown conversation.","es":"Conversación desconocida."},
+  "A exportação excede o limite de 5000 mensagens.":{"en":"Export exceeds the 5,000-message limit.","es":"La exportación supera el límite de 5000 mensajes."},
+  "Selecione no máximo 50 conversas por exportação.":{"en":"Select at most 50 conversations per export.","es":"Selecciona como máximo 50 conversaciones por exportación."}
 });

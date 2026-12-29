@@ -16,6 +16,11 @@ function summarizeMessage(msg, index, t) {
   return `#${index + 1} · ${role}${snippet ? `: ${snippet}` : ''}`;
 }
 
+export function filterExportableMessages(messages = [], jobs = []) {
+  const a2aJobIds = new Set((jobs || []).filter((j) => j?.a2a).map((j) => j.id));
+  return (messages || []).filter((m) => m && !m.superseded && !a2aJobIds.has(m.jobId));
+}
+
 export function listExportableConversations(state, t) {
   const items = [];
   for (const agent of state.agents || []) {
@@ -63,7 +68,8 @@ export function openExportDialog({
   let includeToolOutputs = true;
   let redactSecrets = true;
   let latestResult = null;
-  let dirty = true;
+  let latestPayloadKey = '';
+  let requestVersion = 0;
   let busy = false;
 
   const box = el('div', { class: 'export-dialog' });
@@ -71,7 +77,7 @@ export function openExportDialog({
     el(
       'p',
       { class: 'export-privacy-note' },
-      t('Exportação local: o arquivo é gerado e baixado diretamente no seu navegador, sem envio externo.')
+      t('Exportação local: o arquivo é gerado no seu Mac e baixado para este dispositivo, sem envio a terceiros.')
     )
   );
 
@@ -82,8 +88,19 @@ export function openExportDialog({
   const convList = el('div', { class: 'export-conv-list' });
   const checkboxes = new Map();
 
+  function buildPayload() {
+    return {
+      conversationIds: [...selectedIds],
+      format,
+      includeAttachments,
+      includeToolOutputs,
+      redactSecrets,
+      ...(selectedIds.size === 1 && useRange ? { fromMessageId, toMessageId } : {}),
+    };
+  }
+
   function markDirty() {
-    dirty = true;
+    latestPayloadKey = '';
     updateRangeVisibility();
   }
 
@@ -128,8 +145,8 @@ export function openExportDialog({
   const rangeToggleLabel = el('label', { class: 'export-check-row', for: rangeToggleId });
   rangeToggleLabel.append(rangeToggle, el('span', {}, t('Exportar apenas um intervalo de mensagens')));
   const rangeControls = el('div', { class: 'export-range-grid' });
-  const fromSelect = el('select', { id: 'export-from-msg', 'aria-label': t('Mensagem inicial') });
-  const toSelect = el('select', { id: 'export-to-msg', 'aria-label': t('Mensagem final') });
+  const fromSelect = el('select', { id: 'export-from-msg' });
+  const toSelect = el('select', { id: 'export-to-msg' });
   const fromWrap = el('label', { for: 'export-from-msg' }, t('De'));
   fromWrap.append(fromSelect);
   const toWrap = el('label', { for: 'export-to-msg' }, t('Até'));
@@ -140,15 +157,15 @@ export function openExportDialog({
   rangeToggle.addEventListener('change', () => {
     useRange = rangeToggle.checked;
     rangeControls.hidden = !useRange;
-    dirty = true;
+    latestPayloadKey = '';
   });
   fromSelect.addEventListener('change', () => {
     fromMessageId = fromSelect.value;
-    dirty = true;
+    latestPayloadKey = '';
   });
   toSelect.addEventListener('change', () => {
     toMessageId = toSelect.value;
-    dirty = true;
+    latestPayloadKey = '';
   });
 
   rangeFieldset.append(rangeToggleLabel, rangeControls);
@@ -163,7 +180,7 @@ export function openExportDialog({
       return;
     }
     const [onlyId] = [...selectedIds];
-    const msgs = getConversationMessages(onlyId).filter((m) => !m.superseded);
+    const msgs = filterExportableMessages(getConversationMessages(onlyId), state.jobs);
     if (!msgs.length) {
       rangeFieldset.hidden = true;
       useRange = false;
@@ -200,7 +217,7 @@ export function openExportDialog({
     radio.addEventListener('change', () => {
       if (radio.checked) {
         format = opt.value;
-        dirty = true;
+        latestPayloadKey = '';
       }
     });
     const label = el('label', { class: 'export-radio-chip', for: id });
@@ -218,7 +235,7 @@ export function openExportDialog({
     input.checked = initial;
     input.addEventListener('change', () => {
       onChange(input.checked);
-      dirty = true;
+      latestPayloadKey = '';
     });
     const label = el('label', { class: 'export-check-row', for: id });
     label.append(input, el('span', {}, labelText));
@@ -230,7 +247,7 @@ export function openExportDialog({
   addOption('export-include-attachments', t('Incluir anexos (metadados)'), includeAttachments, (v) => {
     includeAttachments = v;
   });
-  addOption('export-include-tools', t('Incluir saídas de ferramentas e delegações'), includeToolOutputs, (v) => {
+  addOption('export-include-tools', t('Incluir mensagens de sistema, cards e delegações'), includeToolOutputs, (v) => {
     includeToolOutputs = v;
   });
   box.append(optionsFieldset);
@@ -238,34 +255,32 @@ export function openExportDialog({
   // 5. Status, stats, and preview
   const statusEl = el('p', { class: 'export-status', role: 'status', 'aria-live': 'polite' });
   const errorEl = el('p', { class: 'export-error', role: 'alert' });
-  const previewPre = el('pre', { class: 'export-preview', tabindex: '0', 'aria-label': t('Prévia da exportação') });
+  const previewPre = el('pre', { class: 'export-preview', role: 'region', tabindex: '0', 'aria-label': t('Prévia da exportação') });
 
   async function generateExport() {
-    if (busy) return null;
     if (!selectedIds.size) {
       errorEl.textContent = t('Selecione pelo menos uma conversa para exportar.');
       return null;
     }
+    const version = ++requestVersion;
+    const payload = buildPayload();
+    const payloadKey = JSON.stringify(payload);
     busy = true;
+    box.setAttribute('aria-busy', 'true');
     errorEl.textContent = '';
     statusEl.textContent = t('Gerando prévia…');
     previewBtn.disabled = true;
     downloadBtn.disabled = true;
     try {
-      const payload = {
-        conversationIds: [...selectedIds],
-        format,
-        includeAttachments,
-        includeToolOutputs,
-        redactSecrets,
-        ...(selectedIds.size === 1 && useRange ? { fromMessageId, toMessageId } : {}),
-      };
       const result = await api('export', payload);
+      if (version !== requestVersion || payloadKey !== JSON.stringify(buildPayload())) {
+        return null;
+      }
       latestResult = result;
-      dirty = false;
+      latestPayloadKey = payloadKey;
       const stats = result.stats || {};
       const sizeText = `${formatBytes(stats.bytes)} / ${formatBytes(stats.limitBytes)}`;
-      const redactedText = redactSecrets
+      const redactedText = payload.redactSecrets
         ? t(' · {count} segredo(s) ocultado(s)', { count: stats.redactionsCount || 0 })
         : '';
       statusEl.textContent = t('{conversations} conversa(s) · {messages} mensagem(ns) · {size}{redacted}', {
@@ -281,13 +296,18 @@ export function openExportDialog({
           : text;
       return result;
     } catch (err) {
-      errorEl.textContent = t(err.message || 'Não foi possível gerar a exportação.');
-      statusEl.textContent = '';
+      if (version === requestVersion) {
+        errorEl.textContent = t(err.message || 'Não foi possível gerar a exportação.');
+        statusEl.textContent = '';
+      }
       return null;
     } finally {
-      busy = false;
-      previewBtn.disabled = false;
-      downloadBtn.disabled = false;
+      if (version === requestVersion) {
+        busy = false;
+        box.removeAttribute('aria-busy');
+        previewBtn.disabled = false;
+        downloadBtn.disabled = false;
+      }
     }
   }
 
@@ -296,7 +316,8 @@ export function openExportDialog({
   const downloadBtn = button(
     t('Baixar arquivo'),
     async () => {
-      const result = dirty || !latestResult ? await generateExport() : latestResult;
+      const currentKey = JSON.stringify(buildPayload());
+      const result = latestResult && latestPayloadKey === currentKey ? latestResult : await generateExport();
       if (!result) return;
       downloadTextFile(result.filename, result.content, result.mime);
       toast(t('Arquivo exportado: {name}', { name: result.filename }));

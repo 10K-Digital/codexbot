@@ -9,24 +9,31 @@ const LOCAL_PATH_PLACEHOLDER = '[local-path]';
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}\b/gi,
-  /\b(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,})\b/g,
-  /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
-  /\b(xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
-  /\b(AIza[0-9A-Za-z_-]{30,})\b/g,
-  /\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-  /(https?:\/\/)([^\s:@/]+):([^\s@/]+)@/gi,
+  /(?<![A-Za-z0-9_-])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])((?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])(glpat-[A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])(npm_[A-Za-z0-9]{16,})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])(xox[baprs]-[A-Za-z0-9-]{12,})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])(AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])((?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
+  /([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi,
   /(#device=)([a-f0-9]{32,})/gi,
   /(equipe_files=)([^;\s]+)/gi,
-  /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token)\b(\s*[:=]\s*["']?)([^\s"',;}\])]{6,})(["']?)/gi,
+  // JSON / quoted key-value pairs with quoted values (may contain spaces)
+  /((?:"|')?[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token)[A-Za-z0-9_.-]*(?:"|')?)(\s*[:=]\s*)(["'])([^"'\r\n]{4,})\3/gi,
+  // Unquoted key-value pairs (e.g. .env lines like GITHUB_TOKEN=abc123)
+  /(?<![A-Za-z0-9])([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token)[A-Za-z0-9_.-]*)(\s*[:=]\s*)([^\s"',;}\])]{6,})/gi,
 ];
 
 const SENSITIVE_PATH_PATTERNS = [
   /file:\/\/\/[^\s"'<>)\]]+/gi,
-  /(?:\/Users\/[^/\s"'<>)\]]+|\/home\/[^/\s"'<>)\]]+)(?:\/[^\s"'<>)\]]*)?/g,
-  /[A-Za-z]:\\Users\\[^\\\s"'<>)\]]+(?:\\[^\s"'<>)\]]*)?/g,
-  /\/(?:private\/var|var\/folders|etc\/shadow|etc\/passwd)[^\s"'<>)\]]*/g,
-  /(?:\.private|\.runtime|\.ssh|\.gnupg|\.aws)(?:\/[^\s"'<>)\]]*)?/g,
+  /(?<![\w.:/-])(?:\/Users\/[^/\r\n"'<>)\]]+(?:\/[^\s"'<>)\]]*)?|\/home\/[^/\s"'<>)\]]+(?:\/[^\s"'<>)\]]*)?|\/Volumes\/[^/\r\n"'<>)\]]+(?:\/[^\s"'<>)\]]*)?)/g,
+  /(?<![\w.:/-])~\/[^\s"'<>)\]]+/g,
+  /(?<![\w.:\\-])[A-Za-z]:\\Users\\[^\\\r\n"'<>)\]]+(?:\\[^\s"'<>)\]]*)?/g,
+  /(?<![\w.:/-])\/(?:private\/var|var\/folders|etc\/shadow|etc\/passwd)(?:\/[^\s"'<>)\]]*)?/g,
+  /(?<![\w.])(?:\.private|\.runtime|\.ssh|\.gnupg|\.aws)(?=\/|\s|$)(?:\/[^\s"'<>)\]]*)?/g,
 ];
 
 export function escapeHtml(value) {
@@ -54,7 +61,7 @@ export function redactSecretsInText(text, counter = { count: 0 }) {
     out = out.replace(pattern, (...args) => {
       counter.count += 1;
       const match = args[0];
-      if (/^https?:\/\//i.test(match)) {
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(match)) {
         return `${args[1]}${REDACTED}@`;
       }
       if (/^#device=/i.test(match) || /^equipe_files=/i.test(match)) {
@@ -63,8 +70,13 @@ export function redactSecretsInText(text, counter = { count: 0 }) {
       if (/^(Bearer|Basic)\s+/i.test(match)) {
         return `${args[1]} ${REDACTED}`;
       }
+      // Quoted key-value: (key)(sep)(quote)(val)
+      if (args.length >= 7 && typeof args[2] === 'string' && /[:=]/.test(args[2]) && (args[3] === '"' || args[3] === "'")) {
+        return `${args[1]}${args[2]}${args[3]}${REDACTED}${args[3]}`;
+      }
+      // Unquoted key-value: (key)(sep)(val)
       if (args.length >= 6 && typeof args[2] === 'string' && /[:=]/.test(args[2])) {
-        return `${args[1]}${args[2]}${REDACTED}${args[4] || ''}`;
+        return `${args[1]}${args[2]}${REDACTED}`;
       }
       return REDACTED;
     });
@@ -133,13 +145,41 @@ function sanitizeAttachment(att, ctx) {
   };
 }
 
+function summarizeCardBlock(block, ctx) {
+  if (!block || typeof block !== 'object') return null;
+  const type = typeof block.type === 'string' ? block.type : 'block';
+  if (type === 'text' && block.text) {
+    return { type, text: sanitizeText(block.text, ctx) };
+  }
+  if (type === 'table' && Array.isArray(block.rows)) {
+    const columns = Array.isArray(block.columns) ? block.columns.map((c) => sanitizeText(c, ctx)) : [];
+    const rows = block.rows.slice(0, 50).map((row) =>
+      Array.isArray(row) ? row.map((cell) => sanitizeText(cell, ctx)) : [sanitizeText(row, ctx)]
+    );
+    return { type, columns, rows };
+  }
+  if (type === 'choice' || type === 'field') {
+    return {
+      type,
+      label: block.label ? sanitizeText(block.label, ctx) : undefined,
+      options: Array.isArray(block.options) ? block.options.map((o) => sanitizeValue(o, ctx)) : undefined,
+    };
+  }
+  if (type === 'html') {
+    return { type, text: '[HTML block omitted]' };
+  }
+  return sanitizeValue(block, ctx);
+}
+
 function sanitizeCard(card, ctx) {
   if (!card || typeof card !== 'object') return null;
+  const blocks = Array.isArray(card.blocks)
+    ? card.blocks.slice(0, 50).map((b) => summarizeCardBlock(b, ctx)).filter(Boolean)
+    : undefined;
   return {
     id: typeof card.id === 'string' ? card.id : undefined,
     title: sanitizeText(card.title || '', ctx),
-    kind: typeof card.kind === 'string' ? card.kind : undefined,
-    summary: card.summary ? sanitizeText(card.summary, ctx) : undefined,
+    blocks: blocks?.length ? blocks : undefined,
     response: card.response
       ? {
           actionId: typeof card.response.actionId === 'string' ? card.response.actionId : undefined,
@@ -163,6 +203,18 @@ function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function cardBlockToLine(block) {
+  if (!block || typeof block !== 'object') return '';
+  if (block.text) return block.text;
+  if (block.type === 'table') {
+    const head = block.columns?.length ? block.columns.join(' | ') : '';
+    const body = (block.rows || []).map((r) => r.join(' | ')).join('; ');
+    return [head, body].filter(Boolean).join(' — ');
+  }
+  if (block.label) return block.label;
+  return JSON.stringify(block);
 }
 
 function renderMarkdown(payload) {
@@ -199,15 +251,18 @@ function renderMarkdown(payload) {
         lines.push('');
       }
       if (msg.card) {
-        lines.push(`**Tool card:** ${msg.card.title || msg.card.kind || 'Card'}`);
-        if (msg.card.summary) lines.push(`> ${msg.card.summary}`);
+        lines.push(`**Card:** ${msg.card.title || 'Card'}`);
+        for (const block of msg.card.blocks || []) {
+          const line = cardBlockToLine(block);
+          if (line) lines.push(`> ${line}`);
+        }
         if (msg.card.response) {
           lines.push(`- Response action: ${msg.card.response.actionId || 'submitted'}`);
         }
         lines.push('');
       }
       if (msg.toolOutputs?.length) {
-        lines.push('**Tool outputs:**');
+        lines.push('**Delegations / Tool outputs:**');
         for (const out of msg.toolOutputs) {
           lines.push(`- ${out.summary}`);
         }
@@ -234,17 +289,18 @@ function renderHtml(payload) {
                 })
                 .join('')}</ul></div>`
             : '';
+          const cardBlocksHtml = msg.card?.blocks?.length
+            ? `<ul>${msg.card.blocks.map((b) => `<li>${escapeHtml(cardBlockToLine(b))}</li>`).join('')}</ul>`
+            : '';
           const card = msg.card
-            ? `<div class="meta-block"><strong>Tool card:</strong> ${escapeHtml(msg.card.title || msg.card.kind || 'Card')}${
-                msg.card.summary ? `<p>${escapeHtml(msg.card.summary)}</p>` : ''
-              }${
+            ? `<div class="meta-block"><strong>Card:</strong> ${escapeHtml(msg.card.title || 'Card')}${cardBlocksHtml}${
                 msg.card.response?.actionId
                   ? `<p class="muted">Response: ${escapeHtml(msg.card.response.actionId)}</p>`
                   : ''
               }</div>`
             : '';
           const tools = msg.toolOutputs?.length
-            ? `<div class="meta-block"><strong>Tool outputs</strong><ul>${msg.toolOutputs
+            ? `<div class="meta-block"><strong>Delegations / Tool outputs</strong><ul>${msg.toolOutputs
                 .map((out) => `<li>${escapeHtml(out.summary)}</li>`)
                 .join('')}</ul></div>`
             : '';
@@ -346,6 +402,7 @@ export function buildConversationExport({
 
   const ctx = { redactSecrets: redactSecrets !== false, counter: { count: 0 } };
   const conversations = [];
+  const attachedExchangeJobs = new Set();
   let totalMessages = 0;
 
   for (const id of rawIds) {
@@ -382,6 +439,28 @@ export function buildConversationExport({
     const exportedMessages = [];
     for (const m of list) {
       if (!includeToolOutputs && isToolOrSystemMessage(m)) continue;
+
+      const text = sanitizeText(m.text || '', ctx);
+      const attachments =
+        includeAttachments && Array.isArray(m.attachments) && m.attachments.length
+          ? m.attachments.map((att) => sanitizeAttachment(att, ctx)).filter(Boolean)
+          : undefined;
+      const card = includeToolOutputs && m.card ? sanitizeCard(m.card, ctx) : undefined;
+      let toolOutputs;
+      if (includeToolOutputs && m.jobId && exchangesByJob.has(m.jobId) && !attachedExchangeJobs.has(m.jobId)) {
+        attachedExchangeJobs.add(m.jobId);
+        toolOutputs = exchangesByJob.get(m.jobId).map((ex) => ({
+          from: sanitizeText(ex.from || '', ctx),
+          to: sanitizeText(ex.to || '', ctx),
+          summary: sanitizeText(
+            `${ex.from || 'agent'} -> ${ex.to || 'agent'}: ${ex.text || ex.summary || ''}`.trim(),
+            ctx
+          ),
+        }));
+      }
+
+      if (!text && !attachments?.length && !card && !toolOutputs?.length) continue;
+
       totalMessages += 1;
       if (totalMessages > MAX_EXPORT_MESSAGES) {
         throw Error(`A exportação excede o limite de ${MAX_EXPORT_MESSAGES} mensagens.`);
@@ -392,28 +471,11 @@ export function buildConversationExport({
         role: m.role || 'assistant',
         from: m.from ? sanitizeText(m.from, ctx) : undefined,
         createdAt: typeof m.createdAt === 'string' ? m.createdAt : undefined,
-        text: sanitizeText(m.text || '', ctx),
+        text,
       };
-
-      if (includeAttachments && Array.isArray(m.attachments) && m.attachments.length) {
-        item.attachments = m.attachments.map((att) => sanitizeAttachment(att, ctx)).filter(Boolean);
-      }
-
-      if (includeToolOutputs && m.card) {
-        item.card = sanitizeCard(m.card, ctx);
-      }
-
-      if (includeToolOutputs && m.jobId && exchangesByJob.has(m.jobId)) {
-        const jobExchanges = exchangesByJob.get(m.jobId);
-        item.toolOutputs = jobExchanges.map((ex) => ({
-          from: sanitizeText(ex.from || '', ctx),
-          to: sanitizeText(ex.to || '', ctx),
-          summary: sanitizeText(
-            `${ex.from || 'agent'} -> ${ex.to || 'agent'}: ${ex.text || ex.summary || ''}`.trim(),
-            ctx
-          ),
-        }));
-      }
+      if (attachments?.length) item.attachments = attachments;
+      if (card) item.card = card;
+      if (toolOutputs?.length) item.toolOutputs = toolOutputs;
 
       exportedMessages.push(item);
     }

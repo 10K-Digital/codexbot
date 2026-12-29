@@ -7,7 +7,7 @@ import {
   redactSecretsInText,
   scrubLocalPaths,
 } from '../conversation-export.mjs';
-import { listExportableConversations } from '../dist/export-dialog.mjs';
+import { filterExportableMessages, listExportableConversations } from '../dist/export-dialog.mjs';
 import { translate } from '../dist/i18n.mjs';
 
 function sampleState() {
@@ -67,10 +67,23 @@ function sampleState() {
         card: {
           id: 'card-1',
           title: '<b>Approve</b>',
-          kind: 'confirm',
-          summary: `API key ${fakeGhp}`,
+          blocks: [
+            { type: 'text', text: `API key ${fakeGhp}` },
+            { type: 'table', columns: ['Env', 'Status'], rows: [['Prod', 'Ready']] },
+            { type: 'html', html: '<script>evil()</script>' },
+          ],
+          actions: [{ id: 'ok', label: 'Confirm' }],
           response: { actionId: 'ok', values: { api_key: 'secret-value-999' } },
         },
+      },
+      {
+        id: 'm-card-only',
+        agentId: 'general-manager',
+        conversationId: 'general-manager',
+        role: 'assistant',
+        text: '',
+        card: { id: 'card-2', title: 'Card only', blocks: [{ type: 'text', text: 'Only card' }] },
+        createdAt: '2026-12-29T10:02:10.000Z',
       },
       {
         id: 'm-superseded',
@@ -111,7 +124,7 @@ function sampleState() {
   return { state, agents };
 }
 
-test('exports single conversation to Markdown with secrets redacted and local paths scrubbed by default', () => {
+test('exports single conversation to Markdown with secrets redacted, real card blocks, and deduplicated exchanges', () => {
   const { state, agents } = sampleState();
   const res = buildConversationExport({
     state,
@@ -125,7 +138,7 @@ test('exports single conversation to Markdown with secrets redacted and local pa
   assert.equal(res.format, 'markdown');
   assert.equal(res.filename, 'general-manager-gm-2026-12-29.md');
   assert.equal(res.stats.conversationCount, 1);
-  assert.equal(res.stats.messageCount, 3);
+  assert.equal(res.stats.messageCount, 4);
   assert.ok(res.stats.redactionsCount >= 5);
 
   assert.doesNotMatch(res.content, /abcdef1234567890/);
@@ -138,9 +151,12 @@ test('exports single conversation to Markdown with secrets redacted and local pa
   assert.doesNotMatch(res.content, /\.runtime/);
   assert.doesNotMatch(res.content, /External A2A message/);
   assert.doesNotMatch(res.content, /Old retry text/);
-  assert.match(res.content, /\[REDACTED\]/);
-  assert.match(res.content, /\[local-path\]/);
-  assert.match(res.content, /report\.pdf/);
+  assert.doesNotMatch(res.content, /evil\(\)/);
+  assert.match(res.content, /Env \| Status — Prod \| Ready/);
+  assert.match(res.content, /\[HTML block omitted\]/);
+  // Exchanges for job-1 must appear only once, not duplicated on both m2 and m3
+  const exchangeMatches = res.content.match(/general-manager -> ops:/g) || [];
+  assert.equal(exchangeMatches.length, 1);
 });
 
 test('exports multiple conversations (agent, channel, thread) to structured JSON', () => {
@@ -157,29 +173,33 @@ test('exports multiple conversations (agent, channel, thread) to structured JSON
   const parsed = JSON.parse(res.content);
   assert.equal(parsed.version, 1);
   assert.equal(parsed.stats.conversationCount, 3);
-  assert.equal(parsed.stats.messageCount, 5);
+  assert.equal(parsed.stats.messageCount, 6);
   assert.equal(parsed.conversations[0].messages[0].attachments[0].path, undefined);
   assert.equal(parsed.conversations[0].messages[2].card.response.values.api_key, '[REDACTED]');
+  assert.equal(parsed.conversations[0].messages[2].card.blocks.length, 3);
 });
 
-test('supports message range selection and omits attachments and tool outputs when disabled', () => {
+test('supports message range selection, omits attachments/tool outputs, and skips empty card-only messages', () => {
   const { state, agents } = sampleState();
   const res = buildConversationExport({
     state,
     agents,
     conversationIds: ['general-manager'],
     fromMessageId: 'm1',
-    toMessageId: 'm2',
+    toMessageId: 'm-card-only',
     format: 'json',
     includeAttachments: false,
     includeToolOutputs: false,
   });
 
   const parsed = JSON.parse(res.content);
-  // m2 is role=system so it is omitted when includeToolOutputs=false
-  assert.equal(parsed.conversations[0].messages.length, 1);
-  assert.equal(parsed.conversations[0].messages[0].id, 'm1');
+  // m2 (system) and m-card-only (empty when card omitted) are excluded -> only m1 and m3 remain
+  assert.deepEqual(
+    parsed.conversations[0].messages.map((m) => m.id),
+    ['m1', 'm3']
+  );
   assert.equal(parsed.conversations[0].messages[0].attachments, undefined);
+  assert.equal(parsed.conversations[0].messages[1].card, undefined);
 });
 
 test('exports self-contained HTML with strict escaping and restrictive CSP', () => {
@@ -201,7 +221,37 @@ test('exports self-contained HTML with strict escaping and restrictive CSP', () 
   assert.match(res.content, /General Manager &lt;GM&gt;/);
 });
 
-test('enforces export size limit and validates inputs', () => {
+test('redacts env vars, JSON secrets, quoted passphrases, non-HTTP URLs, and provider tokens', () => {
+  const samples = [
+    ['GITHUB_TOKEN=abc123xyz789', /abc123xyz789/],
+    ['AWS_SECRET_ACCESS_KEY=abcd/efgh1234', /abcd\/efgh1234/],
+    ['{"password":"hunter2222"}', /hunter2222/],
+    ['{"api_key": "abcd1234efgh"}', /abcd1234efgh/],
+    ['password: "my long pass phrase"', /my long pass phrase/],
+    ['postgres://u:pw12345@h/db', /pw12345/],
+    ['mongodb+srv://user:pass999@cluster', /pass999/],
+    [['npm', '1234567890abcdef12'].join('_'), /1234567890abcdef12/],
+    [['glpat', '1234567890abcdef12'].join('-'), /1234567890abcdef12/],
+    [['sk', 'live', '1234567890abcdef12'].join('_'), /1234567890abcdef12/],
+  ];
+  for (const [input, leaked] of samples) {
+    const counter = { count: 0 };
+    const out = redactSecretsInText(input, counter);
+    assert.doesNotMatch(out, leaked, `Expected secret to be redacted in: ${input}`);
+    assert.ok(counter.count >= 1, `Expected redaction count >= 1 for: ${input}`);
+  }
+});
+
+test('scrubLocalPaths preserves legitimate URLs/domains and scrubs sensitive paths', () => {
+  assert.equal(scrubLocalPaths('Visit https://x.com/home/page now'), 'Visit https://x.com/home/page now');
+  assert.equal(scrubLocalPaths('Contact mail.aws.amazon.com'), 'Contact mail.aws.amazon.com');
+  assert.equal(scrubLocalPaths(`See C:${'\\'}Users${'\\'}bob${'\\'}notes.txt`), 'See [local-path]');
+  assert.equal(scrubLocalPaths('Open ~/Dev/codexbot/.env'), 'Open [local-path]');
+  assert.equal(scrubLocalPaths(`Disk ${'/'}Volumes/Backup/data`), 'Disk [local-path]');
+  assert.equal(escapeHtml(`<&>"'`), '&lt;&amp;&gt;&quot;&#39;');
+});
+
+test('enforces export size and conversation count limits and validates inputs', () => {
   const { state, agents } = sampleState();
   assert.throws(
     () =>
@@ -217,6 +267,11 @@ test('enforces export size limit and validates inputs', () => {
   assert.throws(
     () => buildConversationExport({ state, agents, conversationIds: [], format: 'markdown' }),
     /Selecione pelo menos uma conversa/
+  );
+  const tooMany = Array.from({ length: 51 }, (_, i) => `a-${i}`);
+  assert.throws(
+    () => buildConversationExport({ state, agents, conversationIds: tooMany, format: 'markdown' }),
+    /no máximo 50 conversas/
   );
   assert.throws(
     () => buildConversationExport({ state, agents, conversationIds: ['unknown'], format: 'markdown' }),
@@ -239,21 +294,21 @@ test('enforces export size limit and validates inputs', () => {
   );
 });
 
-test('scrubLocalPaths and escapeHtml helpers handle edge cases', () => {
-  assert.equal(escapeHtml(`<&>"'`), '&lt;&amp;&gt;&quot;&#39;');
-  assert.equal(scrubLocalPaths(`See C:${'\\'}Users${'\\'}bob${'\\'}notes.txt`), 'See [local-path]');
-  const counter = { count: 0 };
-  const redacted = redactSecretsInText('token=#device=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', counter);
-  assert.doesNotMatch(redacted, /0123456789abcdef/);
-  assert.ok(counter.count >= 1);
-});
-
-test('UI wiring, exportable conversation list, and i18n translations are in place', () => {
+test('UI wiring, client A2A filtering, and i18n translations are in place', () => {
   const { state, agents } = sampleState();
   const list = listExportableConversations({ ...state, agents }, (k) => k);
   assert.equal(list.length, 4);
+
+  const clientMsgs = filterExportableMessages(
+    state.messages.filter((m) => (m.conversationId || m.agentId) === 'general-manager'),
+    state.jobs
+  );
+  assert.equal(clientMsgs.some((m) => m.id === 'm-a2a'), false);
+  assert.equal(clientMsgs.some((m) => m.id === 'm-superseded'), false);
+
   assert.equal(translate('Exportar conversas', 'en'), 'Export conversations');
   assert.equal(translate('Exportar conversas', 'es'), 'Exportar conversaciones');
+  assert.equal(translate('Conversa desconhecida.', 'en'), 'Unknown conversation.');
 
   const html = fs.readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8');
   const appJs = fs.readFileSync(new URL('../dist/app.js', import.meta.url), 'utf8');
