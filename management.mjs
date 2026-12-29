@@ -42,7 +42,7 @@ export function management({catalog,state,root,persist,byAgent,resetAgent}){
   byAgent.delete(id);reconcileDeletedAgents();return {ok:true};
  }
  reconcileDeletedAgents();
- function skill(b,internal=false){const name=text(b.name,120),description=text(b.description,1200),instructions=text(b.instructions,100000);if(b.category!==undefined&&b.category!==null&&typeof b.category!=='string')throw Error('Categoria inválida.');const category=normalizeCategory(b.category,{native:internal});const existing=b.id?catalog.skills.find(s=>s.id===b.id):null;if(b.id&&!existing)throw Error('Skill não encontrada.');
+ function skill(b,internal=false){const name=text(b.name,120),description=text(b.description,1200),instructions=text(b.instructions,100000);if(b.category!==undefined&&b.category!==null&&typeof b.category!=='string')throw Error('Categoria inválida.');const existing=b.id?catalog.skills.find(s=>s.id===b.id):null;if(b.id&&!existing)throw Error('Skill não encontrada.');const rawCategory=b.category===undefined?existing?.category:b.category;const category=normalizeCategory(rawCategory,{native:internal});
  const id=existing?.id||slug(name)||'skill-'+randomUUID().slice(0,8);if(!existing&&catalog.skills.some(s=>s.id===id))throw Error('Já existe uma skill com esse nome.');
  if(!internal&&(isNativeSkill(existing)||nativeIds.has(id)||b.native===true))throw Error('As instruções de skills nativas são gerenciadas pelo sistema.');
  const dir=path.join(root,'.private/skills',id);fs.mkdirSync(dir,{recursive:true,mode:0o700});const target=path.join(dir,'SKILL.md');

@@ -301,11 +301,13 @@ const server=http.createServer(async(req,res)=>{
     const query=(url.searchParams.get('q')||'').slice(0,200);
     const category=url.searchParams.get('category')||'all';
     const duplicatesOnly=url.searchParams.get('duplicates')==='1'||url.searchParams.get('duplicates')==='true';
-    const agentId=url.searchParams.get('agentId')||'';
+    const agentId=(url.searchParams.get('agentId')||'').trim();
     const targetAgent=agentId?catalog.agents.find(a=>a.id===agentId):null;
+    if(agentId&&!targetAgent)return send(404,{error:'Agente não encontrado'});
     const duplicates=findDuplicateGroups(allSkills);
-    const scope=duplicatesOnly?'duplicates':targetAgent?'agent':'all';
-    const filtered=filterSkills(allSkills,{query,category,scope,agentSkillIds:targetAgent?.skills||[],duplicateIds:new Set(duplicates.bySkillId.keys())});
+    const dupIds=new Set(duplicates.bySkillId.keys());
+    const basePool=targetAgent?allSkills.filter(s=>targetAgent.skills.includes(s.id)):allSkills;
+    const filtered=filterSkills(basePool,{query,category,scope:duplicatesOnly?'duplicates':'all',agentSkillIds:targetAgent?.skills||[],duplicateIds:dupIds});
     return send(200,{skills:filtered,total:allSkills.length,categories:summarizeCategories(allSkills),duplicateGroups:duplicates.groups});
    }
    if(req.method==='GET'&&url.pathname==='/api/skill'){const id=(url.searchParams.get('id')||'').trim();if(!id)return send(400,{error:'Informe o identificador da skill.'});const s=catalog.skills.find(s=>s.id===id);if(!s)return send(404,{error:'Skill não encontrada'});if(isNativeSkill(s))return send(403,{error:'As instruções de skills nativas são gerenciadas pelo sistema.'});try{return send(200,manage.readSkill(s.id));}catch(e){return send(422,{error:e.message||'As instruções da skill não estão disponíveis.'});}}
@@ -346,7 +348,7 @@ const server=http.createServer(async(req,res)=>{
    return send(404,{error:'Rota desconhecida'});
   }
   if(req.method!=='GET')return send(405,{error:'Método não permitido'});
-  const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
+  const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/skill-library.mjs':'skill-library.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
   res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));

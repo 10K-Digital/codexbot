@@ -68,15 +68,16 @@ export function findDuplicateGroups(skills = []) {
 }
 
 export function summarizeCategories(skills = []) {
-  const counts = new Map();
+  const buckets = new Map();
   for (const skill of skills) {
     if (!skill) continue;
     const cat = normalizeCategory(skill.category, { native: skill.native === true });
-    counts.set(cat, (counts.get(cat) || 0) + 1);
+    const key = normalizeSearchText(cat);
+    const entry = buckets.get(key);
+    if (entry) entry.count += 1;
+    else buckets.set(key, { category: cat, count: 1 });
   }
-  return [...counts.entries()]
-    .map(([category, count]) => ({ category, count }))
-    .sort((a, b) => a.category.localeCompare(b.category, 'pt-BR'));
+  return [...buckets.values()].sort((a, b) => a.category.localeCompare(b.category, 'pt-BR'));
 }
 
 export function filterSkills(skills = [], options = {}) {
@@ -193,8 +194,9 @@ export function createSkillPreviewLoader(fetchSkill) {
     if (!force && existing?.status === 'ready' && existing.hash === expectedHash) {
       return existing;
     }
-    if (!force && inFlight.has(skill.id)) {
-      return inFlight.get(skill.id);
+    const activeFlight = inFlight.get(skill.id);
+    if (!force && activeFlight && activeFlight.hash === expectedHash) {
+      return activeFlight.promise;
     }
 
     const requestId = ++seq;
@@ -230,12 +232,12 @@ export function createSkillPreviewLoader(fetchSkill) {
         return next;
       })
       .finally(() => {
-        if (inFlight.get(skill.id) === promise) {
+        if (inFlight.get(skill.id)?.promise === promise) {
           inFlight.delete(skill.id);
         }
       });
 
-    inFlight.set(skill.id, promise);
+    inFlight.set(skill.id, { promise, hash: expectedHash });
     return promise;
   }
 

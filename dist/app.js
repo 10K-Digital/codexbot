@@ -237,8 +237,13 @@ function renderSkillResults(container){
   c.append(actions);
   if(expanded){
    const previewBox=el('div',{class:'skill-preview'});
-   const st=skillPreviewLoader.getState(s.id);
-   if(st.status==='loading'){
+   const expectedHash=s.contentHash??null;
+   let st=skillPreviewLoader.getState(s.id);
+   if(st.status==='idle'||(st.status==='ready'&&st.hash!==expectedHash)){
+    previewBox.setAttribute('aria-busy','true');
+    previewBox.append(el('p',{class:'muted'},t('Carregando instruções...')));
+    void skillPreviewLoader.load(s).then(()=>{if(tab==='skills'&&container.isConnected)renderSkillResults(container);});
+   }else if(st.status==='loading'){
     previewBox.setAttribute('aria-busy','true');
     previewBox.append(el('p',{class:'muted'},t('Carregando instruções...')));
    }else if(st.status==='error'){

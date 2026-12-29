@@ -214,3 +214,85 @@ test('management integration: saves categories, computes contentHash, detects du
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('summarizeCategories merges accent-equivalent categories consistently with filterSkills', () => {
+  const skills = [
+    { id: 's1', name: 'A', description: 'd', category: 'Código', native: false },
+    { id: 's2', name: 'B', description: 'd', category: 'codigo', native: false },
+  ];
+  const summary = summarizeCategories(skills);
+  assert.equal(summary.length, 1);
+  assert.equal(summary[0].count, 2);
+  assert.equal(filterSkills(skills, { category: summary[0].category }).length, 2);
+});
+
+test('createSkillPreviewLoader starts a new request when contentHash changes mid-flight and ignores stale response', async () => {
+  const resolvers = [];
+  const loader = createSkillPreviewLoader(id => new Promise(resolve => {
+    resolvers.push(resolve);
+  }));
+
+  const p1 = loader.load({ id: 's1', native: false, contentHash: 'h1' });
+  const p2 = loader.load({ id: 's1', native: false, contentHash: 'h2' });
+  await Promise.resolve();
+  assert.equal(resolvers.length, 2);
+
+  // Resolve newer request first, then older stale request
+  resolvers[1]({ id: 's1', instructions: 'Versão nova', contentHash: 'h2' });
+  const r2 = await p2;
+  assert.equal(r2.status, 'ready');
+  assert.equal(r2.data.instructions, 'Versão nova');
+
+  resolvers[0]({ id: 's1', instructions: 'Versão antiga', contentHash: 'h1' });
+  await p1;
+  const current = loader.getState('s1');
+  assert.equal(current.status, 'ready');
+  assert.equal(current.data.instructions, 'Versão nova');
+  assert.equal(current.hash, 'h2');
+});
+
+test('management preserves existing category when omitted and clears it when explicitly empty', () => {
+  const root = makeTempRoot();
+  try {
+    const catalog = { agents: [], skills: [], routines: [] };
+    const state = { channels: [], routines: [], messageThreads: [], jobs: [] };
+    const manage = management({
+      catalog,
+      state,
+      root,
+      persist: () => {},
+      byAgent: new Map(),
+      resetAgent: () => {},
+    });
+
+    const created = manage.skill({
+      name: 'Deploy',
+      description: 'Passos',
+      category: 'Operações',
+      instructions: 'Passo 1',
+    });
+    const updatedWithoutCategory = manage.skill({
+      id: created.id,
+      name: 'Deploy',
+      description: 'Passos atualizados',
+      instructions: 'Passo 1 e 2',
+    });
+    assert.equal(updatedWithoutCategory.category, 'Operações');
+
+    const clearedCategory = manage.skill({
+      id: created.id,
+      name: 'Deploy',
+      description: 'Passos atualizados',
+      category: '',
+      instructions: 'Passo 1 e 2',
+    });
+    assert.equal(clearedCategory.category, 'Geral');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('server.mjs exposes /skill-library.mjs in static allowlist for browser import', () => {
+  const serverSource = fs.readFileSync(path.join(process.cwd(), 'server.mjs'), 'utf8');
+  assert.match(serverSource, /'\/skill-library\.mjs'\s*:\s*'skill-library\.mjs'/);
+});
