@@ -312,6 +312,21 @@ test('UI wiring, client A2A filtering, and i18n translations are in place', () =
 
   const html = fs.readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8');
   const appJs = fs.readFileSync(new URL('../dist/app.js', import.meta.url), 'utf8');
+  const serverJs = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
   assert.match(html, /id="export-chat"/);
   assert.match(appJs, /openExportDialog/);
+  assert.match(serverJs, /'\/export-dialog\.mjs'\s*:\s*'export-dialog\.mjs'/);
+});
+
+test('secret redaction runs in linear time on large non-whitespace inputs and avoids double redaction', () => {
+  const bigBlob = 'A'.repeat(100_000);
+  const start = performance.now();
+  const out = redactSecretsInText(bigBlob, { count: 0 });
+  const elapsedMs = performance.now() - start;
+  assert.equal(out.length, 100_000);
+  assert.ok(elapsedMs < 250, `Expected linear-time redaction (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+
+  const envLine = `ANTHROPIC_API_KEY=${['sk', 'ant', '1234567890abcdef1234'].join('-')}`;
+  assert.equal(redactSecretsInText(envLine, { count: 0 }), 'ANTHROPIC_API_KEY=[REDACTED]');
+  assert.equal(scrubLocalPaths(`Use \`${'/'}Users${'/'}alice/app\``), 'Use `[local-path]`');
 });
