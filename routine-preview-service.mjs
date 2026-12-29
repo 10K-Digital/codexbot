@@ -6,6 +6,7 @@ import {
  validateRoutines
 } from './routine-simulator.mjs';
 import {validTimezone} from './dist/timezone.mjs';
+import {validateRoutinePrompt} from './dist/schedule.mjs';
 
 export const DEFAULT_PREVIEW_TIMEZONE='America/Sao_Paulo';
 const DEFAULT_HOURS=72;
@@ -495,6 +496,22 @@ export function createRoutinePreviewService({
    now:from
   });
   const candidateValidation=explainValidation(candidateValidationRaw);
+  if(Object.prototype.hasOwnProperty.call(candidate,'prompt')){
+   try{
+    validateRoutinePrompt(candidate.prompt);
+   }catch(e){
+    candidateValidation.errors.push({
+     routineId:candidate.id,
+     code:'EMPTY_PROMPT',
+     title:'Instruções vazias',
+     explanation:e.message,
+     suggestion:'Descreva o que o agente deve fazer.',
+     rawMessage:e.message
+    });
+    candidateValidation.errorCount=candidateValidation.errors.length;
+    candidateValidation.valid=false;
+   }
+  }
 
   const diff=diffRoutineEvents(beforeReport.events,afterReport.events,candidate.id,displayTz);
   const afterRoutinesById=indexRoutines(afterRoutines);

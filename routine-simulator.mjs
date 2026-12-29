@@ -111,7 +111,7 @@ export function parseExportPayload(input,{defaultTimezone}={}){
   const scheduleSlots=raw.scheduleSlots&&typeof raw.scheduleSlots==='object'&&!Array.isArray(raw.scheduleSlots)?{...raw.scheduleSlots}:{};
   const activeRoutineIds=Array.isArray(raw.jobs)
    ?[...new Set(raw.jobs.filter(j=>j&&j.routineId&&['queued','running','waiting'].includes(j.status)).map(j=>j.routineId))]
-   :[];
+   :(Array.isArray(raw.activeRoutineIds)?[...new Set(raw.activeRoutineIds.filter(id=>typeof id==='string'&&id.trim()))]:[]);
   return {defaultTimezone:tz,routines:raw.routines,scheduleSlots,activeRoutineIds};
  }
  throw Error('Formato de exportação inválido: esperado um array de rotinas ou um objeto com a propriedade "routines".');
@@ -506,10 +506,14 @@ export function analyzeSchedule(routines,events,{
     peakRoutineIds=[...activeSet];
    }
    if(active>concurrencyLimit){
+    const iso=new Date(pt.t).toISOString();
     const last=overLimitWindows[overLimitWindows.length-1];
-    if(!last||last.utc!==new Date(pt.t).toISOString()){
+    if(last&&last.utc===iso){
+     last.concurrent=Math.max(last.concurrent,active);
+     last.routineIds=[...activeSet];
+    }else{
      overLimitWindows.push({
-      utc:new Date(pt.t).toISOString(),
+      utc:iso,
       concurrent:active,
       limit:concurrencyLimit,
       routineIds:[...activeSet]
@@ -841,6 +845,9 @@ export function formatTextReport(report,outage=null){
   lines.push(`  - One-time catch-up at recovery: ${outage.catchUpOnce.length}`);
   lines.push(`  - Immediate recurring at recovery tick: ${outage.immediateAtRecovery.length}`);
   lines.push(`  - Deferred (active job in flight): ${outage.deferredBusy.length}`);
+  if(outage.truncated){
+   lines.push('  - Note: missed recurring slots were truncated at the event cap.');
+  }
  }
 
  return lines.join('\n')+'\n';

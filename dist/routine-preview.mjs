@@ -68,11 +68,12 @@ function localDiagnosticFallback(candidate,timezone,t){
  try{
   validateRoutinePrompt(candidate?.prompt);
  }catch(e){
-  warnings.push({
+  errors.push({
    code:'EMPTY_PROMPT',
    title:t('Instruções vazias'),
    explanation:t(e.message),
-   suggestion:t('Descreva o que o agente deve fazer.')
+   suggestion:t('Descreva o que o agente deve fazer.'),
+   rawMessage:e.message
   });
  }
  return {
@@ -220,6 +221,9 @@ function renderDiff(container,diff,{el,t}){
 function renderOutageResult(container,outage,{el,t}){
  container.replaceChildren();
  if(!outage)return;
+ if(outage.truncated||outage.summary?.truncated){
+  container.append(el('p',{class:'muted'},t('Simulação de indisponibilidade truncada pelo limite máximo de eventos; slots perdidos posteriores podem não aparecer.')));
+ }
  const summary=el('p',{class:'preview-meta'});
  summary.textContent=t('Janela: {start} → {end} · Recorrentes perdidas: {missed} · Únicas recuperadas: {catchUp} · Recorrentes no retorno: {immediate} · Adiadas por fila ocupada: {busy}',{
   start:outage.outage?.formattedStart||outage.outage?.start||'',

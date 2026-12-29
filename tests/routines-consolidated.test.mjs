@@ -11,7 +11,7 @@ import {
  createRoutinePreviewPanel,
  readDraftFromEditor
 } from '../dist/routine-preview.mjs';
-import {simulateOutageRecovery,validateRoutines} from '../routine-simulator.mjs';
+import {formatTextReport,parseExportPayload,simulateOutageRecovery,validateRoutines} from '../routine-simulator.mjs';
 import {createRoutinePreviewService} from '../routine-preview-service.mjs';
 
 function makeDom(){
@@ -317,4 +317,78 @@ test('integration: routineEditor + attachRoutineEditorPreview + service stay rea
  const draft=readDraftFromEditor(editor,baseState.routines[0],'America/Sao_Paulo',{scheduleChanged:true});
  assert.ok(Number.isNaN(draft.schedule.minute));
  assert.equal(JSON.stringify(baseState),stateSnapshot,'read-only guarantee preserved after edits');
+});
+
+test('review M1: simultaneous burst includes candidate even when ordered last at the same timestamp',()=>{
+ const from=Date.parse('2026-12-29T00:00:00Z');
+ const state={
+  timezone:'UTC',
+  routines:[
+   {id:'a',name:'A',agentId:'a1',enabled:true,timezone:'UTC',cron:'0 9 * * *',prompt:'a'},
+   {id:'b',name:'B',agentId:'a2',enabled:true,timezone:'UTC',cron:'0 9 * * *',prompt:'b'},
+   {id:'c',name:'C',agentId:'a3',enabled:true,timezone:'UTC',cron:'0 9 * * *',prompt:'c'},
+   {id:'z',name:'Z',agentId:'a4',enabled:true,timezone:'UTC',cron:'0 10 * * *',prompt:'z'}
+  ]
+ };
+ const service=createRoutinePreviewService({getState:()=>state,defaultTimezone:'UTC'});
+ const res=service.previewChange(
+  {id:'z',name:'Z',agentId:'a4',enabled:true,timezone:'UTC',cron:'0 9 * * *',prompt:'z'},
+  {from,hours:24,burstWindowMinutes:5,burstThreshold:3}
+ );
+ assert.equal(res.candidateBurstWindowCount,1);
+ assert.equal(res.candidateBurstWindows.length,1);
+ assert.equal(res.candidateBurstWindows[0].count,4);
+ assert.ok(res.candidateBurstWindows[0].routines.some(r=>r.routineId==='z'));
+});
+
+test('review M2: parseExportPayload preserves activeRoutineIds across re-normalization (CLI outage)',()=>{
+ const rawState={
+  timezone:'UTC',
+  routines:[
+   {id:'once-busy',name:'Once Busy',agentId:'a1',enabled:true,timezone:'UTC',schedule:{kind:'once',at:'2026-12-29T01:00:00Z'}}
+  ],
+  jobs:[
+   {id:'j1',routineId:'once-busy',status:'running'}
+  ]
+ };
+ const parsedOnce=parseExportPayload(rawState);
+ const parsedTwice=parseExportPayload(parsedOnce);
+ assert.deepEqual(parsedTwice.activeRoutineIds,['once-busy']);
+
+ const outage=simulateOutageRecovery(parsedOnce,{
+  outageStart:'2026-12-29T00:00:00Z',
+  outageEnd:'2026-12-29T02:00:00Z'
+ });
+ assert.equal(outage.deferredBusy.length,1);
+ assert.equal(outage.deferredBusy[0].routineId,'once-busy');
+});
+
+test('review L1 & L2: empty prompt invalidates online preview and outage truncation notice renders in UI and text report',async()=>{
+ const state={
+  timezone:'UTC',
+  routines:[{id:'r1',name:'R1',agentId:'a1',enabled:true,timezone:'UTC',cron:'0 9 * * *',prompt:'ok'}]
+ };
+ const service=createRoutinePreviewService({getState:()=>state,defaultTimezone:'UTC'});
+ const res=service.previewChange(
+  {id:'r1',name:'R1',agentId:'a1',enabled:true,timezone:'UTC',cron:'0 9 * * *',prompt:'   '},
+  {from:Date.parse('2026-12-29T00:00:00Z'),hours:24}
+ );
+ assert.equal(res.validation.valid,false);
+ assert.ok(res.validation.errors.some(e=>e.code==='EMPTY_PROMPT'));
+
+ const textReport=formatTextReport(
+  {window:{from:'2026-12-29T00:00:00Z',to:'2026-12-29T02:00:00Z',durationHours:2},defaultTimezone:'UTC',validation:{ok:true,validCount:1,errors:[],warnings:[]},events:[],truncated:false,analysis:{totalEvents:0,truncated:false,collisions:[],agentCollisions:[],concurrency:{estimatedDurationMinutes:5,limit:2,peak:0,peakAt:null,peakRoutineIds:[],peakByAgent:{},skippedWhileBusy:[],overLimitCount:0,overLimitWindows:[]},neverFires:[],excessiveFrequency:[],dstDeduplicated:[]}},
+  {outageStart:'2026-12-29T00:00:00Z',outageEnd:'2026-12-29T02:00:00Z',durationMinutes:120,truncated:true,missedRecurring:[],catchUpOnce:[],immediateAtRecovery:[],deferredBusy:[]}
+ );
+ assert.match(textReport,/truncated at the event cap/i);
+
+ const {el,button,textOf}=makeDom();
+ const client={
+  async previewSchedule(){return {readOnly:true,displayTimezone:'UTC',summary:{totalRuns:0,truncated:false},validation:{valid:true,errors:[],warnings:[]},upcomingRuns:[],overlaps:{hasConflicts:false,exactCollisionCount:0,burstWindowCount:0,exactCollisions:[],burstWindows:[]}};},
+  async previewOutage(){return {readOnly:true,truncated:true,outage:{formattedStart:'s',formattedEnd:'e'},summary:{missedRecurringCount:10,catchUpOnceCount:0,immediateAtRecoveryCount:0,skippedBusyCount:0,truncated:true},missedRecurring:[],recoveryDispatches:[],skippedBusy:[]};}
+ };
+ const panel=createRoutinePreviewPanel({el,button,client,agentId:'a1'});
+ await panel._ready;
+ await panel._runOutage(2);
+ assert.match(textOf(panel),/truncada pelo limite máximo de eventos/i);
 });
