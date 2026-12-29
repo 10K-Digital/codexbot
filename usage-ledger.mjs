@@ -10,6 +10,7 @@ const MAX_ROTATED_FILES_LIMIT = 1000;
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES = 5;
 const DEFAULT_BUCKET_MS = 60 * 60 * 1000;
+const LOCK_STALE_MS = 30_000;
 const LOCK_RETRY_LIMIT = 200;
 
 // Strict identifier format: no whitespace, prose, or control characters
@@ -307,6 +308,101 @@ export function readUsageLedger(filePath, options = {}) {
   return withFileLock(lockPath, () => readUsageLedgerUnlocked(resolved, options));
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function readLockMeta(filePath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const stat = fs.fstatSync(fd);
+    const raw = fs.readFileSync(fd, 'utf8').trim();
+    const [pidStr] = raw.split(':');
+    const ownerPid = Number(pidStr);
+    return { stat, raw, ownerPid };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function isStaleLockMeta(meta, nowMs = Date.now()) {
+  if (!meta) return false;
+  if (nowMs - meta.stat.mtimeMs <= LOCK_STALE_MS) return false;
+  if (Number.isInteger(meta.ownerPid) && meta.ownerPid > 0 && isProcessAlive(meta.ownerPid)) {
+    return false;
+  }
+  return true;
+}
+
+function tryBreakStaleLock(lockPath) {
+  const meta = readLockMeta(lockPath);
+  if (!isStaleLockMeta(meta)) return;
+
+  const recoverPath = `${lockPath}.recover`;
+  const recoverToken = `${process.pid}:${crypto.randomUUID()}`;
+  const recoverTmp = `${recoverPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
+  let recoverAcquired = false;
+
+  fs.writeFileSync(recoverTmp, recoverToken, { encoding: 'utf8', mode: 0o600 });
+  try {
+    try {
+      fs.linkSync(recoverTmp, recoverPath);
+      recoverAcquired = true;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') return;
+      // Reap an orphaned .recover lock whose owner PID is dead and past LOCK_STALE_MS
+      const recMeta = readLockMeta(recoverPath);
+      if (isStaleLockMeta(recMeta)) {
+        try {
+          const cur = fs.lstatSync(recoverPath);
+          if (cur.ino === recMeta.stat.ino && cur.dev === recMeta.stat.dev) {
+            fs.unlinkSync(recoverPath);
+            fs.linkSync(recoverTmp, recoverPath);
+            recoverAcquired = true;
+          }
+        } catch {
+          return;
+        }
+      }
+    }
+  } finally {
+    try { fs.unlinkSync(recoverTmp); } catch { /* ignore */ }
+  }
+
+  if (!recoverAcquired) return;
+
+  try {
+    const freshMeta = readLockMeta(lockPath);
+    if (!isStaleLockMeta(freshMeta)) return;
+    const cur = fs.lstatSync(lockPath);
+    if (cur.ino === freshMeta.stat.ino && cur.dev === freshMeta.stat.dev) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // ignore if already removed
+  } finally {
+    try {
+      const current = fs.readFileSync(recoverPath, 'utf8').trim();
+      if (current === recoverToken) {
+        fs.unlinkSync(recoverPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function withFileLock(lockPath, fn) {
   const token = `${process.pid}:${crypto.randomUUID()}`;
   const tmpPath = `${lockPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
@@ -322,6 +418,7 @@ function withFileLock(lockPath, fn) {
         break;
       } catch (err) {
         if (!err || err.code !== 'EEXIST') throw err;
+        tryBreakStaleLock(lockPath);
         const sab = new SharedArrayBuffer(4);
         Atomics.wait(new Int32Array(sab), 0, 0, 5);
       }
