@@ -24,6 +24,7 @@ import {createPush} from './push.mjs';
 import {management,resolveTargets,isNativeSkill,publicSkill} from './management.mjs';
 import {createAttachmentStore} from './attachments.mjs';
 import {createA2A,a2aRoute} from './a2a.mjs';
+import {queryUsageDashboard,resolveUsageLedgerPath} from './usage-dashboard.mjs';
 const ROOT=path.dirname(fileURLToPath(import.meta.url)),DATA=path.join(ROOT,'.runtime');
 const config=ensureInstallation(ROOT);
 const PORT=Number(process.env.CODEXBOT_PORT||process.env.EQUIPE_PORT||4320),SITE=config.siteOrigin||null;
@@ -296,6 +297,27 @@ const server=http.createServer(async(req,res)=>{
    if(req.method==='POST'&&url.pathname==='/api/uploads')return send(201,await attachments.upload(req,url.searchParams.get('name')));
    if(req.method==='GET'&&url.pathname==='/api/push/config')return send(200,{publicKey:push.publicKey,...push.status()});
    if(req.method==='GET'&&url.pathname==='/api/skill'){const s=catalog.skills.find(s=>s.id===url.searchParams.get('id'));if(!s)return send(404,{error:'Skill não encontrada'});if(isNativeSkill(s))return send(403,{error:'As instruções de skills nativas são gerenciadas pelo sistema.'});return send(200,manage.readSkill(s.id));}
+   if(req.method==='GET'&&url.pathname==='/api/usage'){
+    const conversationLabels=Object.create(null);
+    for(const a of catalog.agents)conversationLabels[a.id]=a.name;
+    for(const c of state.channels||[])conversationLabels['channel:'+c.id]='#'+c.name;
+    for(const th of state.messageThreads||[])conversationLabels[th.id]=th.title||th.id;
+    const ledgerPath=resolveUsageLedgerPath(DATA,process.env);
+    try{
+     return send(200,queryUsageDashboard(ledgerPath,{
+      period:url.searchParams.get('period'),
+      conversationId:url.searchParams.get('conversationId'),
+      provider:url.searchParams.get('provider'),
+      model:url.searchParams.get('model'),
+      limit:url.searchParams.get('limit'),
+      offset:url.searchParams.get('offset'),
+      conversationLabels,
+     }));
+    }catch(err){
+     if(err instanceof RangeError)return send(400,{error:err.message});
+     return send(500,{error:'Não foi possível ler o registro local de uso.'});
+    }
+   }
    if(req.method!=='POST')return send(405,{error:'Método não permitido'});const b=await body(req);
    if(url.pathname==='/api/feedback/rate')return send(200,feedback.rate(b));
    if(url.pathname==='/api/feedback/settings')return send(200,feedback.settings(b));
