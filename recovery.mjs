@@ -4,17 +4,20 @@ const MAX_EXECUTED_ACTIONS=20;
 
 export function recordExecutedAction(job,action={},now=new Date().toISOString()){
  if(!job||typeof job!=='object')return;
+ const rawName=String(action.name||action.type||'action').replace(/[^a-zA-Z0-9_:-]/g,'').slice(0,80);
  const entry={
-  type:String(action.type||'tool').slice(0,40),
-  name:String(action.name||action.type||'action').slice(0,80),
+  type:String(action.type||'tool').replace(/[^a-zA-Z0-9_:-]/g,'').slice(0,40)||'tool',
+  name:rawName||'action',
   at:now,
   sideEffect:Boolean(action.sideEffect)
  };
  if(entry.sideEffect)job.possibleSideEffects=true;
  job.executedActions??=[];
+ job.executedActionsTotal=(job.executedActionsTotal||job.executedActions.length)+1;
  job.executedActions.push(entry);
  if(job.executedActions.length>MAX_EXECUTED_ACTIONS){
-  job.executedActions=job.executedActions.slice(-MAX_EXECUTED_ACTIONS);
+  const dropIdx=job.executedActions.findIndex(a=>!a.sideEffect);
+  job.executedActions.splice(dropIdx>=0?dropIdx:0,1);
  }
 }
 
@@ -35,21 +38,21 @@ export function markJobInterrupted(job,{reason='server_restart',error,now=new Da
   attempt.finishedAt=now;
   attempt.error=message;
  }
+ const actions=Array.isArray(job.executedActions)?job.executedActions:[];
+ const possibleSideEffects=Boolean(job.possibleSideEffects||job.turnStartUncertain||job.turnId||actions.some(a=>a.sideEffect));
  delete job.resumeQueued;
  delete job.activity;
  delete job.recovering;
  job.turnStartUncertain=false;
- const actions=Array.isArray(job.executedActions)?job.executedActions:[];
- const possibleSideEffects=Boolean(job.possibleSideEffects||actions.some(a=>a.sideEffect));
  if(possibleSideEffects)job.possibleSideEffects=true;
  job.interruption={
   reason,
   previousStatus,
   interruptedAt:now,
   possibleSideEffects,
-  executedActionsCount:actions.length,
+  executedActionsCount:Math.max(Number(job.executedActionsTotal)||0,actions.length),
   lastActivity,
-  resumable:!job.cancelRequested&&!job.voice&&!job.feedbackReview&&!job.a2a
+  resumable:!job.cancelRequested&&!job.voice&&!job.feedbackReview&&!job.a2a&&!job.parentJob&&!job.replyTo
  };
  return job;
 }
@@ -70,8 +73,10 @@ export function markInterruptedOnBoot(state,now=new Date().toISOString()){
 
 export function buildResumePrompt(job){
  const actions=Array.isArray(job?.executedActions)?job.executedActions:[];
+ const total=Math.max(Number(job?.executedActionsTotal)||0,actions.length);
+ const omitted=total>actions.length?` (+${total-actions.length} ações anteriores omitidas)`:'';
  const actionSummary=actions.length
-  ?actions.map(a=>`${a.name}${a.sideEffect?' (com efeito colateral)':''}`).join(', ')
+  ?actions.map(a=>`${a.name}${a.sideEffect?' (com efeito colateral)':''}`).join(', ')+omitted
   :'';
  const lines=['[Retomada manual de execução interrompida]'];
  if(actionSummary){
@@ -83,7 +88,7 @@ export function buildResumePrompt(job){
  }else{
   lines.push('A execução anterior foi interrompida antes de concluir. Verifique o estado atual e continue de onde parou sem duplicar trabalho.');
  }
- lines.push('',String(job?.text||''));
+ lines.push('',String(job?.originalText||job?.text||''));
  return lines.join('\n');
 }
 
@@ -135,12 +140,13 @@ export function createRecovery({state,agents,persist,interrupt,restart,enqueue,t
   const hasSideEffects=Boolean(job.possibleSideEffects||job.interruption?.possibleSideEffects);
   if(hasSideEffects&&input.confirmed!==true)throw Error('Confirme que revisou as ações já realizadas antes de retomar.');
   const nextJob=enqueue(job.agentId,buildResumePrompt(job),{
-   from:'user',
+   from:job.from||'user',
    conversationId:job.conversationId||job.agentId,
    attachments:Array.isArray(job.attachmentIds)?job.attachmentIds:[],
    attachmentOwner:job.attachmentOwner||'owner',
    routineId:job.routineId||null,
-   resumedFromJobId:job.id
+   resumedFromJobId:job.id,
+   originalText:job.originalText||job.text
   });
   job.resumedByJobId=nextJob.id;
   job.resumedAt=new Date().toISOString();

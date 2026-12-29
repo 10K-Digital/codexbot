@@ -57,13 +57,13 @@ function message(agentId,role,text,extra={}){const job=state.jobs.find(j=>j.id==
 function reply(id,result){if(child?.stdin.writable)child.stdin.write(JSON.stringify({id,result})+'\n');}
 function rpc(method,params={}){return new Promise((resolve,reject)=>{if(!child?.stdin.writable)return reject(Error('Codex desconectado.'));const id=++rpcSeq,timer=setTimeout(()=>{requests.delete(id);reject(Error('Codex demorou para responder a '+method));},60000);requests.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n');});}
 function textOutput(text,success=true){return {success,contentItems:[{type:'inputText',text:typeof text==='string'?text:JSON.stringify(text)}]};}
-function enqueue(agentId,text,{from='user',parentJob=null,depth=0,routineId=null,attachments:attachmentIds=[],attachmentOwner='owner',a2a=null,conversationId=agentId,suppressUser=false,resumedFromJobId=null}={}){
+function enqueue(agentId,text,{from='user',parentJob=null,depth=0,routineId=null,attachments:attachmentIds=[],attachmentOwner='owner',a2a=null,conversationId=agentId,suppressUser=false,resumedFromJobId=null,originalText=null}={}){
  if(recovery.busy)throw Error('Uma recuperação está em andamento. Aguarde antes de enviar outra mensagem.');
  if(!byAgent.has(agentId))throw Error('Agente desconhecido.');if(!Array.isArray(attachmentIds)||attachmentIds.length>10)throw Error('Use até 10 anexos por mensagem.');
  attachmentIds.forEach(id=>attachments.get(id,attachmentOwner));text=safeText(text|| (attachmentIds.length?'Analise os arquivos anexados.':''));
  if(state.jobs.filter(j=>['queued','running','waiting'].includes(j.status)).length>=40)throw Error('Fila cheia. Aguarde uma execução terminar.');
  if(depth>4)throw Error('Limite de quatro níveis de delegação atingido.');
- const job={id:randomUUID(),agentId,text,from,parentJob,depth,routineId,conversationId,attachmentIds,attachmentOwner,...(a2a?{a2a}:{}),...(resumedFromJobId?{resumedFromJobId}:{}),status:'queued',createdAt:timestamp()};state.jobs.push(job);
+ const job={id:randomUUID(),agentId,text,from,parentJob,depth,routineId,conversationId,attachmentIds,attachmentOwner,...(a2a?{a2a}:{}),...(resumedFromJobId?{resumedFromJobId}:{}),...(originalText?{originalText}:{}),status:'queued',createdAt:timestamp()};state.jobs.push(job);
  const historyText=resumedFromJobId?'Retomando execução interrompida…':routineId?'Executando rotina '+(state.routines.find(r=>r.id===routineId)?.name||from.replace(/^Rotina: /,'')||routineId)+'…':text;
  if(!suppressUser)message(agentId,from==='user'?'user':'system',historyText,{jobId:job.id,from,attachments:attachmentIds.map(id=>attachments.publicFile(attachments.get(id)))});persist();void pump();return job;
 }
@@ -121,7 +121,7 @@ function handleEvent(x){if(liveVoice.event(x))return;const p=x.params||{},agentI
   if(m){m.text=p.item.text||m.text;m.streaming=false;}else message(agentId,'assistant',p.item.text||'',{itemId:p.item.id,jobId:job.id});persist();
  }
  if(x.method==='item/completed'&&p.item&&((p.item.type==='commandExecution'&&Number.isInteger(p.item.exitCode)&&p.item.exitCode!==0)||(p.item.type==='mcpToolCall'&&p.item.error))){failureMemory.record({...job,error:p.item.type+' failed'+(p.item.exitCode!==undefined?' (exit '+p.item.exitCode+')':'')},{event:'tool:'+p.item.id});}
- if(x.method==='item/started'&&p.item?.type!=='agentMessage'){job.activity=p.item?.type||'working';recordExecutedAction(job,{type:'item',name:job.activity,sideEffect:['commandExecution','fileChange','mcpToolCall','computerUse','collabAgentToolCall'].includes(p.item?.type)},timestamp());persist();}
+ if(x.method==='item/started'&&p.item?.type!=='agentMessage'){job.activity=p.item?.type||'working';if(['commandExecution','fileChange','mcpToolCall','computerUse','collabAgentToolCall'].includes(p.item?.type))recordExecutedAction(job,{type:'item',name:job.activity,sideEffect:true},timestamp());persist();}
  if(x.method==='error'){recordTurnError(job,p);failureMemory.record(job,{event:'transport'});persist();}
  if(x.method==='turn/started'&&job.voice){job.turnId=p.turn?.id;persist();}
  if(x.method==='turn/completed'&&job.voice){job.status='running';delete job.turnId;persist();return;}

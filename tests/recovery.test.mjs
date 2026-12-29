@@ -88,3 +88,23 @@ test('resume enforces side-effect confirmation, prevents duplicate resume and av
  assert(enqueued[1].text.includes('NÃO repita automaticamente'));
  assert(buildResumePrompt(state.jobs[1]).includes('Publish update'));
 });
+
+test('review hardening: preserves side effects over cap, blocks delegated resume, avoids chained prefix and treats uncertain turn as side effect',()=>{
+ const job={id:'cap',agentId:'a',status:'running',text:'Original request',turnStartUncertain:true};
+ recordExecutedAction(job,{type:'tool',name:'team_browser:click;evil',sideEffect:true},'2026-12-29T10:00:00Z');
+ for(let i=0;i<22;i++)recordExecutedAction(job,{type:'item',name:'reasoning',sideEffect:false},'2026-12-29T10:00:01Z');
+ markJobInterrupted(job,{reason:'server_restart',now:'2026-12-29T10:01:00Z'});
+ assert.equal(job.executedActions[0].name,'team_browser:clickevil');
+ assert.equal(job.interruption.executedActionsCount,23);
+ assert.equal(job.interruption.possibleSideEffects,true);
+ const prompt1=buildResumePrompt(job);
+ assert(prompt1.includes('team_browser:clickevil'));
+ assert(prompt1.includes('+3 ações anteriores omitidas'));
+ const delegated={id:'del',agentId:'a',status:'running',parentJob:'p1',replyTo:'b',text:'Delegated'};
+ markJobInterrupted(delegated,{reason:'server_restart',now:'2026-12-29T10:01:00Z'});
+ assert.equal(delegated.interruption.resumable,false);
+ const chained={id:'ch2',agentId:'a',status:'interrupted',text:prompt1,originalText:'Original request'};
+ const prompt2=buildResumePrompt(chained);
+ assert.equal(prompt2.split('[Retomada manual de execução interrompida]').length-1,1);
+ assert(prompt2.endsWith('Original request'));
+});
