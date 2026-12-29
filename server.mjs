@@ -2,6 +2,7 @@ import {createRecovery} from './recovery.mjs';
 import {createPublicAccess} from './public-access.mjs';
 import {previewMessageFile} from './file-preview.mjs';
 import {createRoutines,routineTools} from './routines.mjs';
+import {createRoutinePreviewService} from './routine-preview-service.mjs';
 import {chooseRoute,retryDecision,createFailureMemory,outcomeTool,MAX_ATTEMPTS} from './routing.mjs';
 import {contextWindow,searchHistory,createMessageThreads,historyTool} from './context.mjs';
 import {createFeedback,feedbackTool} from './feedback.mjs';
@@ -330,10 +331,13 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/stop'){const j=state.jobs.find(j=>j.id===b.jobId);if(!j)return send(404,{error:'Tarefa desconhecida'});await cancelJob(j);return send(200,{ok:true});}
    if(url.pathname==='/api/timezone')return send(200,routines.setTimezone(b.timezone));
    if(url.pathname==='/api/routine')return send(200,routines.update(b));
+   if(url.pathname==='/api/routines/preview'){const {state:_ignored,...opts}=b||{};return send(200,createRoutinePreviewService({getState:()=>state}).previewSchedule(opts));}
+   if(url.pathname==='/api/routines/preview/change'){const {candidate,state:_ignored,...opts}=b||{};return send(200,createRoutinePreviewService({getState:()=>state}).previewChange(candidate,opts));}
+   if(url.pathname==='/api/routines/preview/outage'){const {state:_ignored,...opts}=b||{};return send(200,createRoutinePreviewService({getState:()=>state}).previewOutage(opts));}
    return send(404,{error:'Rota desconhecida'});
   }
   if(req.method!=='GET')return send(405,{error:'Método não permitido'});
-  const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
+  const files={'/recovery.mjs':'recovery.mjs','/boot.js':'boot.js','/boot.css':'boot.css','/offline.html':'offline.html','/mascot-crying.svg':'mascot-crying.svg','/public-access.js':'public-access.js','/timezone.mjs':'timezone.mjs','/file-links.mjs':'file-links.mjs','/browser-fullscreen.mjs':'browser-fullscreen.mjs','/browser-url.mjs':'browser-url.mjs','/browser-clipboard.mjs':'browser-clipboard.mjs','/navigation.mjs':'navigation.mjs','/schedule.mjs':'schedule.mjs','/routine-editor.mjs':'routine-editor.mjs','/routine-preview.mjs':'routine-preview.mjs','/feedback.js':'feedback.js','/live-voice.js':'live-voice.js','/voice.js':'voice.js','/mascot.svg':'mascot.svg','/':'index.html','/app.js':'app.js','/style.css':'style.css','/favicon.svg':'favicon.svg','/connection.mjs':'connection.mjs','/cards.mjs':'cards.mjs','/manifest.webmanifest':'manifest.webmanifest','/manifest.pt.webmanifest':'manifest.pt.webmanifest','/manifest.en.webmanifest':'manifest.en.webmanifest','/manifest.es.webmanifest':'manifest.es.webmanifest','/icon.svg':'icon.svg','/pwa.js':'pwa.js','/i18n.mjs':'i18n.mjs','/translations.mjs':'translations.mjs','/sw.js':'sw.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/apple-touch-icon.png':'apple-touch-icon.png'};
   if(!files[url.pathname])return send(404,{error:'Arquivo não encontrado'});
   const ext=path.extname(files[url.pathname]),mime={'.png':'image/png','.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.mjs':'text/javascript','.webmanifest':'application/manifest+json'}[ext];
   res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});res.end(fs.readFileSync(path.join(ROOT,'dist',files[url.pathname])));

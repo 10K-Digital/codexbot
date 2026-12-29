@@ -35,3 +35,14 @@ export function onceDate(value,{future=false,now=Date.now()}={}){
 export function routineSchedule(r){return r.schedule?.kind==='once'?r.schedule:cronToSchedule(r.cron);}
 export function describeRoutine(r,t=x=>x){return r.schedule?.kind==='once'?t('Uma única vez')+' · '+new Intl.DateTimeFormat('pt-BR',{timeZone:r.timezone||detectedTimezone(),dateStyle:'short',timeStyle:'short'}).format(new Date(r.schedule.at)):describeSchedule(r.cron,t);}
 export const saoPauloInput=at=>localDateInput(at,'America/Sao_Paulo');
+export const readNumberInput=input=>!input?NaN:(Number.isFinite(input.valueAsNumber)?input.valueAsNumber:(input.value===''||input.value==null?NaN:Number(input.value)));
+export function validateRoutinePrompt(prompt){
+ const value=typeof prompt==='string'?prompt:String(prompt??'');
+ if(!value.trim())throw Error('Informe as instruções da rotina.');
+ return value;
+}
+export function validateRoutineSchedule(schedule,{futureOnce=false,now=Date.now()}={}){
+ if(!schedule||typeof schedule!=='object')throw Error('Frequência inválida.');
+ if(schedule.kind==='once')return {kind:'once',at:onceDate(schedule.at,{future:futureOnce,now}),cron:null};
+ return {kind:schedule.kind,at:null,cron:scheduleToCron(schedule)};
+}
