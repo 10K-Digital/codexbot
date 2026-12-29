@@ -218,3 +218,112 @@ test('renders integrated composer queue panel with controls and inline editing',
  saveBtn.onclick();
  assert.deepEqual(savedEdit,{id:'q1',txt:'Updated first queued'});
 });
+
+test('prevents cross-tab duplicate dispatch and does not restore removed items',async()=>{
+ const storage=memoryStorage();
+ const ids=makeIds();
+ const tab1=createMessageQueue({storage,idGenerator:ids});
+ const tab2=createMessageQueue({storage,idGenerator:ids});
+
+ const item=tab1.enqueue('agent-a',{text:'Cross-tab message'});
+ assert.equal(tab2.get('agent-a').items.length,1);
+
+ let resolveSend;
+ const sent=[];
+ const p1=tab1.dispatchNext('agent-a',(convId,text,_files,clientMessageId)=>new Promise(resolve=>{
+  sent.push({convId,text,clientMessageId});
+  resolveSend=resolve;
+ }),{jobs:[],connected:true,ready:true});
+
+ // Tab 2 sees the active claim from tab 1 and does not dispatch a duplicate
+ const r2=await tab2.dispatchNext('agent-a',async()=>{
+  sent.push({duplicate:true});
+ },{jobs:[],connected:true,ready:true});
+ assert.equal(r2.dispatched,false);
+ assert.equal(sent.length,1);
+ assert.equal(sent[0].clientMessageId,item.id);
+
+ resolveSend({jobId:'j1'});
+ assert.equal((await p1).dispatched,true);
+ // Tab 2 syncs and sees empty queue (does not restore removed item)
+ assert.equal(tab2.get('agent-a').items.length,0);
+});
+
+test('rolls back enqueue when storage persistence fails',()=>{
+ const brokenStorage={
+  getItem:()=>null,
+  setItem:()=>{throw Error('QuotaExceededError');},
+  removeItem:()=>{}
+ };
+ const queue=createMessageQueue({storage:brokenStorage,idGenerator:makeIds()});
+ assert.throws(()=>queue.enqueue('agent-a',{text:'Must not be lost'}),/QuotaExceededError/);
+ assert.equal(queue.get('agent-a').items.length,0);
+});
+
+test('blocks dispatch while editing and preserves active inline editor across refreshes',async()=>{
+ const queue=createMessageQueue({idGenerator:makeIds()});
+ const item=queue.enqueue('agent-a',{text:'Original text'});
+
+ // Dispatch blocked while editing
+ assert.equal(queue.canDispatchNext('agent-a',{jobs:[],connected:true,ready:true,editingItemId:item.id}),false);
+ const blocked=await queue.dispatchNext('agent-a',async()=>({ok:true}),{jobs:[],connected:true,ready:true,editingItemId:item.id});
+ assert.equal(blocked.dispatched,false);
+
+ // Panel preserves existing editor node across periodic refreshes
+ const makeNode=(tag,attrs={},text)=>{
+  const node={tag,attrs:{...attrs},textContent:text??'',children:[],dataset:{},hidden:false,disabled:false,value:'',
+   append(...items){this.children.push(...items);},
+   replaceChildren(...items){this.children=[...items];},
+   setAttribute(k,v){this.attrs[k]=v;},
+   addEventListener(type,fn){this.listeners??={};this.listeners[type]=fn;},
+   querySelector(sel){
+    if(sel==='.queue-item-editor'){
+     const walk=n=>{if(n.attrs?.class==='queue-item-editor')return n;for(const c of n.children||[]){const found=walk(c);if(found)return found;}return null;};
+     return walk(this);
+    }
+    return null;
+   }
+  };
+  return node;
+ };
+ const container=makeNode('div');
+ const opts={
+  busy:false,editingId:item.id,
+  el:(tag,attrs={},text)=>makeNode(tag,attrs,text),
+  button:(text,onclick,cls='secondary')=>({...makeNode('button',{class:cls},text),onclick}),
+  icon:name=>makeNode('svg',{'data-icon':name}),
+  t:(s,vars={})=>s.replace(/\{(\w+)\}/g,(_,k)=>vars[k]??''),
+  onEditStart:()=>{},onEditSave:()=>{},onEditCancel:()=>{},onMove:()=>{},onRemove:()=>{},onPause:()=>{},onResume:()=>{},onClear:()=>{}
+ };
+
+ renderMessageQueuePanel(container,queue.get('agent-a'),opts);
+ const editor1=container.querySelector('.queue-item-editor');
+ assert(editor1);
+ editor1.value='User typing in progress';
+
+ // Second render (simulating 2s refresh) keeps the exact same editor instance and unsaved text
+ renderMessageQueuePanel(container,queue.get('agent-a'),opts);
+ const editor2=container.querySelector('.queue-item-editor');
+ assert.equal(editor2,editor1);
+ assert.equal(editor2.value,'User typing in progress');
+});
+
+test('detects failed job even when a later job in the same conversation completed',()=>{
+ const queue=createMessageQueue({idGenerator:makeIds()});
+ queue.enqueue('agent-a',{text:'Pending message'});
+
+ const mixedJobs=[
+  {id:'j1',agentId:'agent-a',status:'failed',error:'Tool failed'},
+  {id:'j2',agentId:'agent-a',status:'completed'}
+ ];
+ const r1=queue.reconcileWithJobs('agent-a',mixedJobs);
+ assert.equal(r1.pausedNow,true);
+ assert.equal(r1.reason,'error');
+ assert.equal(queue.get('agent-a').paused,true);
+
+ // After manual resume, the already-handled j1 does not re-pause
+ queue.resume('agent-a');
+ const r2=queue.reconcileWithJobs('agent-a',mixedJobs);
+ assert.equal(r2.pausedNow,false);
+ assert.equal(queue.get('agent-a').paused,false);
+});
