@@ -3,11 +3,10 @@ import {scheduleToCron,describeSchedule,routineSchedule,describeRoutine,onceDate
 const readNumber=input=>Number.isFinite(input.valueAsNumber)?input.valueAsNumber:(input.value===''||input.value==null?NaN:Number(input.value));
 const safeOnceInput=(at,timezone)=>{
  const parsed=at?Date.parse(at):NaN;
- try{return localDateInput(Number.isFinite(parsed)?parsed:Date.now()+3600000,timezone);}
- catch{return localDateInput(Date.now()+3600000,timezone);}
+ return localDateInput(Number.isFinite(parsed)?parsed:Date.now()+3600000,timezone);
 };
 export function routineEditor(r,{el,button,t,save,timezone=detectedTimezone()}){
- if(!r||typeof r!=='object')throw new TypeError('Rotina inválida.');
+ if(!r||typeof r!=='object')throw new TypeError(t?t('Rotina inválida.'):'Rotina inválida.');
  const box=el('div',{class:'routine-editor'}),prompt=el('textarea',{rows:9},r.prompt??''),promptLabel=el('label',{},t('Instruções da rotina'));promptLabel.append(prompt);box.append(promptLabel);if(r.timezone&&r.timezone!==timezone)box.append(el('p',{class:'muted'},t('Agenda atual: {zone}. Ao alterar os horários, será usado {local}.',{zone:r.timezone,local:timezone})));
  const existing=routineSchedule(r),initial=existing||{kind:'weekly',days:[1,2,3,4,5],hours:[9],minute:0};let changed=false,saving=false;
  const frequency=el('select'),fields=el('div',{class:'schedule-fields'}),summary=el('p',{class:'muted','aria-live':'polite'}),error=el('p',{role:'alert',class:'form-error'});
@@ -16,6 +15,7 @@ export function routineEditor(r,{el,button,t,save,timezone=detectedTimezone()}){
  let read;
  const update=()=>{try{const current=read();summary.textContent=(current.kind==='once'?describeRoutine({schedule:current,timezone},t):describeSchedule(scheduleToCron(current),t))+' · '+t('Fuso horário: {zone}',{zone:timezone});error.textContent='';}catch(e){summary.textContent=t(e?.message||'Agendamento inválido.');}};
  const markChanged=()=>{changed=true;update();};
+ prompt.oninput=()=>{error.textContent='';prompt.removeAttribute?.('aria-invalid');};
  function render(){
   fields.replaceChildren();const kind=frequency.value,controls={};
   const number=(key,title,value,min,max)=>{const input=el('input',{type:'number',min,max,value});const label=el('label',{},t(title));label.append(input);fields.append(label);controls[key]=input;};
@@ -47,7 +47,8 @@ export function routineEditor(r,{el,button,t,save,timezone=detectedTimezone()}){
   try{
    error.textContent='';
    const promptValue=String(prompt.value??'');
-   if(!promptValue.trim())throw Error('Informe as instruções da rotina.');
+   if(!promptValue.trim()){prompt.setAttribute?.('aria-invalid','true');throw Error('Informe as instruções da rotina.');}
+   prompt.removeAttribute?.('aria-invalid');
    const body={id:r.id,prompt:promptValue};
    if(changed){
     body.timezone=timezone;

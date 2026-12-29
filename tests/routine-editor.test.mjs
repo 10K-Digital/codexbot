@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {routineEditor} from '../dist/routine-editor.mjs';
+import {messages} from '../dist/translations.mjs';
 
 class MockNode {
  constructor(tag, attrs = {}, text = '') {
@@ -117,6 +118,12 @@ test('empty or whitespace prompt is rejected client-side and undefined prompt re
  await submit.click();
  assert.equal(saveCalls, 0);
  assert.equal(error.textContent, 'Informe as instruções da rotina.');
+ assert.equal(textarea.attrs['aria-invalid'], 'true');
+
+ textarea.value = 'Nova instrução';
+ textarea.oninput();
+ assert.equal(error.textContent, '');
+ assert.equal('aria-invalid' in textarea.attrs, false);
 });
 
 test('concurrent submit clicks are blocked by re-entrancy guard and aria-busy resets', async () => {
@@ -198,4 +205,68 @@ test('custom cron is preserved when schedule is not modified', async () => {
  assert.equal(summary.textContent, 'Agendamento personalizado preservado. Altere a frequência apenas se desejar substituí-lo.');
  await submit.click();
  assert.deepEqual(saved, [{id: 'r7', prompt: 'Custom cron'}]);
+});
+
+test('past once date fails closed when modified', async () => {
+ let saveCalls = 0;
+ const box = routineEditor(
+  {id: 'r8', prompt: 'Disparo único', schedule: {kind: 'once', at: new Date(Date.now() + 7200000).toISOString()}},
+  {el, button, t, save: async () => { saveCalls++; }, timezone: 'UTC'}
+ );
+ const fields = find(box, n => n.attrs.class === 'schedule-fields');
+ const dt = find(fields, n => n.tag === 'input' && n.attrs.type === 'datetime-local');
+ const submit = find(box, n => n.tag === 'button');
+ const error = find(box, n => n.attrs.role === 'alert');
+
+ dt.value = '2020-01-01T10:00';
+ fields.onchange();
+ await submit.click();
+ assert.equal(saveCalls, 0);
+ assert.equal(error.textContent, 'Escolha uma data e horário no futuro.');
+});
+
+test('interval and monthly schedules render and save valid payloads', async () => {
+ const saved = [];
+ const box = routineEditor(
+  {id: 'r9', prompt: 'Checar métricas', cron: '15 8-20/3 * * 1-5'},
+  {el, button, t, save: async body => saved.push(body), timezone: 'UTC'}
+ );
+ const select = find(box, n => n.tag === 'select');
+ const submit = find(box, n => n.tag === 'button');
+
+ assert.equal(select.value, 'interval');
+ select.onchange();
+ await submit.click();
+ assert.deepEqual(saved[0].schedule, {kind: 'interval', days: [1, 2, 3, 4, 5], start: 8, end: 20, every: 3, minute: 15});
+
+ select.value = 'monthly';
+ select.onchange();
+ await submit.click();
+ assert.deepEqual(saved[1].schedule, {kind: 'monthly', day: 1, hours: [9], minute: 15});
+});
+
+test('save rejection with Error displays message and re-enables button', async () => {
+ const box = routineEditor(
+  {id: 'r10', prompt: 'Executar', cron: '0 9 * * 1-5'},
+  {el, button, t, save: async () => { throw new Error('Falha no servidor'); }, timezone: 'UTC'}
+ );
+ const submit = find(box, n => n.tag === 'button');
+ const error = find(box, n => n.attrs.role === 'alert');
+
+ await submit.click();
+ assert.equal(error.textContent, 'Falha no servidor');
+ assert.equal(submit.disabled, false);
+ assert.equal('aria-busy' in submit.attrs, false);
+});
+
+test('new routine-editor error messages have en and es translations', () => {
+ for (const key of [
+  'Informe as instruções da rotina.',
+  'Não foi possível salvar a rotina.',
+  'Agendamento inválido.',
+  'Rotina inválida.'
+ ]) {
+  assert.ok(messages[key]?.en, `missing en translation for ${key}`);
+  assert.ok(messages[key]?.es, `missing es translation for ${key}`);
+ }
 });
