@@ -56,7 +56,20 @@ export function chatJobPresentation(jobs,conversationId,connection={}){
  const interrupted=own.findLast(job=>job.status==='interrupted'&&job.error&&!job.cancelRequested&&pending.some(next=>job.finishedAt&&next.createdAt&&job.finishedAt>=next.createdAt));
  const blockedQueue=pending.length&&pending.every(job=>job.status==='queued')&&!jobs.some(job=>job.status==='running')&&interrupted;
  const disconnected=pending.length&&connection.ready===false&&(connection.error||blockedQueue)?pending.at(-1):null;
- const failed=problem||disconnected||(!pending.length&&(latest?.status==='failed'||latest?.status==='interrupted'&&latest.error&&!latest.cancelRequested)?latest:null);
+ if(!pending.length&&latest?.status==='interrupted'&&!latest.cancelRequested&&latest.interruption?.resumable&&!latest.resumedByJobId){
+  return {
+   kind:'interrupted',
+   label:latest.interruption.reason==='server_restart'?'Execução interrompida por reinício.':'Execução interrompida.',
+   agentId:latest.agentId,
+   jobId:latest.id,
+   error:latest.error||'',
+   reason:latest.interruption.reason,
+   possibleSideEffects:Boolean(latest.possibleSideEffects||latest.interruption.possibleSideEffects),
+   executedActionsCount:latest.interruption.executedActionsCount||0,
+   resumable:true
+  };
+ }
+ const failed=problem||disconnected||(!pending.length&&(latest?.status==='failed'||latest?.status==='interrupted'&&latest.error&&!latest.cancelRequested&&!latest.resumedByJobId)?latest:null);
  if(failed)return {kind:'failed',label:'O agente encontrou um problema ao responder.',agentId:failed.agentId,error:disconnected?(connection.error||interrupted?.error||''):failed.error||'',recoverable:jobs.some(job=>job.agentId===failed.agentId&&activeChatJob(job))};
  if(!pending.length)return null;
  const review=pending.find(job=>job.status==='waiting'&&!job.resumeQueued);
@@ -67,10 +80,20 @@ export function chatJobPresentation(jobs,conversationId,connection={}){
  return {kind:'thinking',label:'Pensando…',agentId:current.agentId};
 }
 
-export function renderChatJobState(view,{el,button,t,paintAvatar,recover,review,compose}){
+export function renderChatJobState(view,{el,button,t,paintAvatar,recover,review,compose,resume}){
  const row=el('div',{class:'job-state '+view.kind,role:'status','aria-live':'polite'});
  if(view.kind==='thinking'){const portrait=el('span',{class:'avatar in-view','aria-hidden':'true'});paintAvatar(portrait,view.agentId,true);row.append(portrait);}
  row.append(el('p',{},t(view.label)));
+ if(view.kind==='interrupted'){
+  if(view.error||view.possibleSideEffects||view.executedActionsCount>0){
+   const details=el('details');details.append(el('summary',{},t('Ver o que aconteceu')));
+   if(view.error)details.append(el('p',{},t(view.error)));
+   if(view.possibleSideEffects)details.append(el('p',{},t('Ações já realizadas não serão repetidas automaticamente; revise antes de retomar.')));
+   row.append(details);
+  }
+  if(view.resumable&&typeof resume==='function')row.append(button(t('Retomar execução'),()=>resume(view),'primary'));
+  row.append(button(t('Nova mensagem'),()=>compose(),'secondary'));
+ }
  if(view.kind==='failed'){
   if(view.error){const details=el('details');details.append(el('summary',{},t('Ver o que aconteceu')),el('p',{},t(view.error)));row.append(details);}
   row.append(view.recoverable?button(t('Destravar agente'),()=>recover(view.agentId),'secondary'):button(t('Nova mensagem'),()=>compose(),'secondary'));
