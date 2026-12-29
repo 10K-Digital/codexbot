@@ -3,8 +3,9 @@ const NATIVE_FEEDBACK_ROUTINE_NAME='Revisão semanal de feedbacks';
 const ACTIVE_STATUSES=new Set(['queued','running','waiting']);
 const TERMINAL_STATUSES=new Set(['completed','failed','interrupted']);
 const PERIOD_MS={'24h':24*60*60*1000,'7d':7*24*60*60*1000,'30d':30*24*60*60*1000};
-const DEFAULT_MAX_RUNS=200;
-const MAX_ERROR_LENGTH=500;
+const DEFAULT_MAX_PER_ROUTINE=40;
+const DEFAULT_MAX_RUNS=400;
+const MAX_ERROR_LENGTH=300;
 const defaultT=(text,vars)=>vars?String(text).replace(/\{(\w+)\}/g,(_,k)=>vars[k]??''):String(text);
 
 export function sanitizeErrorText(value){
@@ -13,7 +14,9 @@ export function sanitizeErrorText(value){
  if(!trimmed)return null;
  const redacted=trimmed
   .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,'[redacted]')
+  .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,'$1[redacted]@')
   .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,'$1[redacted]')
+  .replace(/\b((?:api[_-]?key|token|secret|password|passwd|auth)\s*[=:]\s*)([^\s&;,]+)/gi,'$1[redacted]')
   .replace(/\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g,'[redacted]');
  return redacted.length>MAX_ERROR_LENGTH?redacted.slice(0,MAX_ERROR_LENGTH-1)+'…':redacted;
 }
@@ -25,17 +28,27 @@ export function resolveRoutineId(job){
  return null;
 }
 
-export function computeDurationMs(job,now=Date.now()){
+export function computeDurationMs(job){
  if(!job||typeof job!=='object')return null;
- const start=Date.parse(job.startedAt||'');
+ const firstStart=Array.isArray(job.attempts)&&job.attempts[0]?.startedAt?job.attempts[0].startedAt:job.startedAt;
+ const start=Date.parse(firstStart||'');
  if(!Number.isFinite(start))return null;
  const finish=Date.parse(job.finishedAt||'');
  if(Number.isFinite(finish))return finish>=start?finish-start:null;
- if(job.status==='running'||job.status==='waiting')return Math.max(0,now-start);
  return null;
 }
 
-export function collectRoutineRuns({jobs=[],routines=[],messages=[],agents=[],messageThreads=[],maxRuns=DEFAULT_MAX_RUNS,now=Date.now()}={}){
+export function displayDurationMs(run,now=Date.now()){
+ if(!run||typeof run!=='object')return null;
+ if(typeof run.durationMs==='number'&&Number.isFinite(run.durationMs)&&run.durationMs>=0)return run.durationMs;
+ if(ACTIVE_STATUSES.has(run.status)&&run.startedAt){
+  const start=Date.parse(run.startedAt);
+  if(Number.isFinite(start))return Math.max(0,now-start);
+ }
+ return null;
+}
+
+export function collectRoutineRuns({jobs=[],routines=[],messages=[],agents=[],messageThreads=[],maxPerRoutine=DEFAULT_MAX_PER_ROUTINE,maxRuns=DEFAULT_MAX_RUNS}={}){
  if(!Array.isArray(jobs))return [];
  const routineNames=new Map([[NATIVE_FEEDBACK_ROUTINE_ID,NATIVE_FEEDBACK_ROUTINE_NAME]]);
  if(Array.isArray(routines)){
@@ -44,11 +57,12 @@ export function collectRoutineRuns({jobs=[],routines=[],messages=[],agents=[],me
  const validConversations=new Set();
  if(Array.isArray(agents))for(const a of agents)if(a&&typeof a.id==='string')validConversations.add(a.id);
  if(Array.isArray(messageThreads))for(const th of messageThreads)if(th&&typeof th.id==='string')validConversations.add(th.id);
- const jobMessageIds=new Set();
+ const jobFirstMessage=new Map();
  if(Array.isArray(messages)){
-  for(const m of messages)if(m&&typeof m.jobId==='string'&&!m.superseded)jobMessageIds.add(m.jobId);
+  for(const m of messages)if(m&&typeof m.jobId==='string'&&m.id&&!m.superseded&&!jobFirstMessage.has(m.jobId))jobFirstMessage.set(m.jobId,String(m.id));
  }
- const limit=Number.isInteger(maxRuns)&&maxRuns>0?maxRuns:DEFAULT_MAX_RUNS;
+ const perRoutineLimit=Number.isInteger(maxPerRoutine)&&maxPerRoutine>0?maxPerRoutine:DEFAULT_MAX_PER_ROUTINE;
+ const totalLimit=Number.isInteger(maxRuns)&&maxRuns>0?maxRuns:DEFAULT_MAX_RUNS;
  const seen=new Set();
  const runs=[];
  for(const job of jobs){
@@ -59,20 +73,23 @@ export function collectRoutineRuns({jobs=[],routines=[],messages=[],agents=[],me
   const routineName=routineNames.get(routineId)||fromName||routineId;
   const conversationId=typeof job.conversationId==='string'&&job.conversationId.trim()?job.conversationId.trim():(typeof job.agentId==='string'?job.agentId:'');
   const hasTarget=validConversations.size?validConversations.has(conversationId):Boolean(conversationId);
-  const hasConversation=Boolean(conversationId&&hasTarget&&jobMessageIds.has(job.id));
+  const messageId=jobFirstMessage.get(job.id)||null;
+  const hasConversation=Boolean(conversationId&&hasTarget&&messageId);
   const status=typeof job.status==='string'?job.status:'unknown';
+  const firstStart=Array.isArray(job.attempts)&&job.attempts[0]?.startedAt?job.attempts[0].startedAt:job.startedAt;
   runs.push({
    id:String(job.id),
    routineId,
    routineName,
    agentId:typeof job.agentId==='string'?job.agentId:'',
    conversationId:hasConversation?conversationId:null,
+   messageId:hasConversation?messageId:null,
    hasConversation,
    status,
    createdAt:typeof job.createdAt==='string'?job.createdAt:null,
-   startedAt:typeof job.startedAt==='string'?job.startedAt:null,
+   startedAt:typeof firstStart==='string'?firstStart:null,
    finishedAt:typeof job.finishedAt==='string'?job.finishedAt:null,
-   durationMs:computeDurationMs(job,now),
+   durationMs:computeDurationMs(job),
    error:sanitizeErrorText(job.error),
    retryStop:typeof job.retryStop==='string'&&job.retryStop.trim()?job.retryStop.trim():null,
    attemptsCount:Array.isArray(job.attempts)?job.attempts.length:0
@@ -86,7 +103,16 @@ export function collectRoutineRuns({jobs=[],routines=[],messages=[],agents=[],me
   if(vb!==va)return vb-va;
   return b.id.localeCompare(a.id);
  });
- return runs.slice(0,limit);
+ const counts=new Map();
+ const bounded=[];
+ for(const run of runs){
+  const n=counts.get(run.routineId)||0;
+  if(n>=perRoutineLimit)continue;
+  counts.set(run.routineId,n+1);
+  bounded.push(run);
+  if(bounded.length>=totalLimit)break;
+ }
+ return bounded;
 }
 
 export function filterRoutineRuns(runs=[],{routineId='all',agentId='all',status='all',period='all',now=Date.now()}={}){
@@ -102,7 +128,7 @@ export function filterRoutineRuns(runs=[],{routineId='all',agentId='all',status=
   }
   if(windowMs){
    const ts=Date.parse(run.createdAt||run.startedAt||'');
-   if(!Number.isFinite(ts)||now-ts>windowMs)return false;
+   if(!Number.isFinite(ts)||ts>now||now-ts>windowMs)return false;
   }
   return true;
  });
@@ -118,6 +144,7 @@ export function summarizeRoutineRuns(runs=[]){
   return (Number.isFinite(tb)?tb:0)-(Number.isFinite(ta)?ta:0);
  });
  let completed=0,failed=0,interrupted=0,active=0,durationSum=0,durationCount=0;
+ const byRoutine=new Map();
  for(const run of sorted){
   if(run.status==='completed')completed++;
   else if(run.status==='failed')failed++;
@@ -127,12 +154,19 @@ export function summarizeRoutineRuns(runs=[]){
    durationSum+=run.durationMs;
    durationCount++;
   }
+  const key=run.routineId||'default';
+  if(!byRoutine.has(key))byRoutine.set(key,[]);
+  byRoutine.get(key).push(run);
  }
  let consecutiveFailures=0;
- for(const run of sorted){
-  if(ACTIVE_STATUSES.has(run.status))continue;
-  if(run.status==='failed')consecutiveFailures++;
-  else break;
+ for(const group of byRoutine.values()){
+  let streak=0;
+  for(const run of group){
+   if(ACTIVE_STATUSES.has(run.status))continue;
+   if(run.status==='failed')streak++;
+   else break;
+  }
+  if(streak>consecutiveFailures)consecutiveFailures=streak;
  }
  const terminal=completed+failed+interrupted;
  return {
@@ -187,7 +221,7 @@ function formatRunDate(iso,locale){
  return Number.isFinite(d.getTime())?d.toLocaleString(locale||'pt-BR'):'—';
 }
 
-export function renderRoutineSummaryStrip(runs,{el,t=defaultT}={}){
+export function renderRoutineSummaryStrip(runs,{el,t=defaultT,now=Date.now()}={}){
  const summary=summarizeRoutineRuns(runs);
  const strip=el('div',{class:'routine-history-strip'});
  if(!summary.total){
@@ -197,7 +231,8 @@ export function renderRoutineSummaryStrip(runs,{el,t=defaultT}={}){
  const last=summary.lastRun;
  if(last){
   strip.append(el('span',{class:'badge routine-status '+statusTone(last.status)},statusLabel(last.status,t)));
-  if(last.durationMs!==null)strip.append(el('span',{class:'routine-metric'},t('Última duração: {duration}',{duration:formatDuration(last.durationMs)})));
+  const lastMs=displayDurationMs(last,now);
+  if(lastMs!==null)strip.append(el('span',{class:'routine-metric'},t('Última duração: {duration}',{duration:formatDuration(lastMs)})));
  }
  if(summary.successRate!==null)strip.append(el('span',{class:'routine-metric'},t('Sucesso: {rate}%',{rate:summary.successRate})));
  if(summary.consecutiveFailures>0){
@@ -223,20 +258,31 @@ export function renderRoutineHistoryPanel({
 }={}){
  const agentNames=new Map((agents||[]).map(a=>[a.id,a.name]));
  const effectiveAgentId=routineId!=='all'?'all':(filters.scope==='all'?'all':agentId);
- const filtered=filterRoutineRuns(runs,{routineId,agentId:effectiveAgentId,status:filters.status||'all',period:filters.period||'all',now});
- const summary=summarizeRoutineRuns(filtered);
+ const scoped=filterRoutineRuns(runs,{routineId,agentId:effectiveAgentId,status:'all',period:filters.period||'all',now});
+ const summary=summarizeRoutineRuns(scoped);
+ const filtered=filterRoutineRuns(scoped,{status:filters.status||'all',now});
 
  const wrap=el('div',{class:'routine-history-panel'});
  const kpis=el('div',{class:'routine-history-kpis'});
+ const makeKpi=(label,value,cls='')=>{
+  const card=el('div',{class:'routine-kpi'+(cls?' '+cls:'')});
+  card.append(el('span',{class:'muted'},label),el('strong',{},value));
+  return card;
+ };
  kpis.append(
-  el('div',{class:'routine-kpi'},el('span',{class:'muted'},t('Execuções')),el('strong',{},String(summary.total))),
-  el('div',{class:'routine-kpi'},el('span',{class:'muted'},t('Taxa de sucesso')),el('strong',{},summary.successRate===null?'—':summary.successRate+'%')),
-  el('div',{class:'routine-kpi'+(summary.consecutiveFailures>0?' alert':'')},el('span',{class:'muted'},t('Falhas consecutivas')),el('strong',{},String(summary.consecutiveFailures))),
-  el('div',{class:'routine-kpi'},el('span',{class:'muted'},t('Duração média')),el('strong',{},formatDuration(summary.avgDurationMs)))
+  makeKpi(t('Execuções'),String(summary.total)),
+  makeKpi(t('Taxa de sucesso'),summary.successRate===null?'—':summary.successRate+'%'),
+  makeKpi(t('Falhas consecutivas'),String(summary.consecutiveFailures),summary.consecutiveFailures>0?'alert':''),
+  makeKpi(t('Duração média'),formatDuration(summary.avgDurationMs))
  );
  wrap.append(kpis);
 
  const controls=el('div',{class:'routine-history-filters'});
+ const makeFilter=(label,select)=>{
+  const field=el('label',{class:'routine-filter-field'});
+  field.append(el('span',{class:'muted'},label),select);
+  return field;
+ };
  if(showScopeFilter&&routineId==='all'){
   const scopeSelect=el('select',{'aria-label':t('Escopo do histórico')});
   for(const [val,label] of [['agent',t('Este agente')],['all',t('Todas as rotinas')]]){
@@ -245,7 +291,7 @@ export function renderRoutineHistoryPanel({
    scopeSelect.append(opt);
   }
   scopeSelect.onchange=()=>onFilterChange({...filters,scope:scopeSelect.value});
-  controls.append(el('label',{class:'routine-filter-field'},el('span',{class:'muted'},t('Escopo')),scopeSelect));
+  controls.append(makeFilter(t('Escopo'),scopeSelect));
  }
 
  const statusSelect=el('select',{'aria-label':t('Filtrar por status')});
@@ -255,7 +301,7 @@ export function renderRoutineHistoryPanel({
   statusSelect.append(opt);
  }
  statusSelect.onchange=()=>onFilterChange({...filters,status:statusSelect.value});
- controls.append(el('label',{class:'routine-filter-field'},el('span',{class:'muted'},t('Status')),statusSelect));
+ controls.append(makeFilter(t('Status'),statusSelect));
 
  const periodSelect=el('select',{'aria-label':t('Filtrar por período')});
  for(const [val,label] of [['all',t('Todo o período')],['24h',t('Últimas 24h')],['7d',t('Últimos 7 dias')],['30d',t('Últimos 30 dias')]]){
@@ -264,7 +310,7 @@ export function renderRoutineHistoryPanel({
   periodSelect.append(opt);
  }
  periodSelect.onchange=()=>onFilterChange({...filters,period:periodSelect.value});
- controls.append(el('label',{class:'routine-filter-field'},el('span',{class:'muted'},t('Período')),periodSelect));
+ controls.append(makeFilter(t('Período'),periodSelect));
 
  wrap.append(controls);
 
@@ -277,12 +323,10 @@ export function renderRoutineHistoryPanel({
  for(const run of filtered.slice(0,50)){
   const item=el('div',{class:'routine-run-row'});
   const top=el('div',{class:'routine-run-top'});
-  const title=el('strong',{},run.routineName);
-  const badge=el('span',{class:'badge routine-status '+statusTone(run.status)},statusLabel(run.status,t));
-  top.append(title,badge);
+  top.append(el('strong',{},run.routineName),el('span',{class:'badge routine-status '+statusTone(run.status)},statusLabel(run.status,t)));
   item.append(top);
 
-  const metaParts=[formatRunDate(run.createdAt,locale),t('Duração: {duration}',{duration:formatDuration(run.durationMs)})];
+  const metaParts=[formatRunDate(run.createdAt,locale),t('Duração: {duration}',{duration:formatDuration(displayDurationMs(run,now))})];
   if(routineId==='all'&&filters.scope==='all'&&run.agentId)metaParts.unshift(agentNames.get(run.agentId)||run.agentId);
   if(run.attemptsCount>1)metaParts.push(t('{count} tentativas',{count:run.attemptsCount}));
   item.append(el('div',{class:'routine-run-meta muted'},metaParts.join(' · ')));

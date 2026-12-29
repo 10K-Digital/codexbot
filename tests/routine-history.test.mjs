@@ -3,19 +3,21 @@ import {
  collectRoutineRuns,
  filterRoutineRuns,
  summarizeRoutineRuns,
+ displayDurationMs,
  formatDuration,
  sanitizeErrorText,
  renderRoutineSummaryStrip,
  renderRoutineHistoryPanel
 } from '../dist/routine-history.mjs';
 
+// Matches dist/app.js el(tag, attrs, text): only a single text 3rd argument, never child nodes.
 function makeDom(){
- const el=(tag,attrs={},...children)=>{
-  const node={tag,attrs:{...attrs},children:[],value:attrs.value||'',selected:false,onchange:null,onclick:null,
+ const el=(tag,attrs={},text)=>{
+  if(text!==undefined&&text!==null&&typeof text==='object')throw TypeError('el() only accepts text as 3rd argument; use append() for child nodes');
+  const node={tag,attrs:{...attrs},children:[],textContent:text===undefined||text===null?'':String(text),value:attrs.value||'',selected:false,onchange:null,onclick:null,
    append(...items){for(const item of items)if(item!==undefined&&item!==null&&item!==false)this.children.push(item);},
-   text(){return this.children.map(c=>typeof c==='string'?c:c.text()).join(' ');}
+   text(){return [this.textContent,...this.children.map(c=>typeof c==='string'?c:c.text())].filter(Boolean).join(' ');}
   };
-  node.append(...children);
   return node;
  };
  const button=(label,onclick,cls='')=>el('button',{class:cls,onclick},label);
@@ -40,107 +42,111 @@ test('routine history is concise while executor and retries retain the complete 
  ctx.enqueue('a',prompt,{routineId:'r',suppressUser:true});assert.equal(messages.length,2);
 });
 
-test('collectRoutineRuns extracts routine and native feedback runs, bounds retention, and redacts secrets',()=>{
+test('collectRoutineRuns extracts routine and native feedback runs, bounds per-routine retention, preserves first attempt start, and redacts secrets',()=>{
  const now=Date.parse('2026-12-29T18:00:00Z');
  const jobs=[
   {id:'chat-1',agentId:'gm',text:'Oi',status:'completed',createdAt:'2026-12-29T17:00:00Z'},
-  {id:'run-1',agentId:'gm',routineId:'r1',conversationId:'gm',text:'SECRET PROMPT',threadId:'t-1',status:'completed',createdAt:'2026-12-29T15:00:00Z',startedAt:'2026-12-29T15:00:02Z',finishedAt:'2026-12-29T15:00:47Z',attempts:[{number:1,status:'completed'}]},
-  {id:'run-2',agentId:'gm',routineId:'r1',conversationId:'thread:abc',status:'failed',createdAt:'2026-12-29T16:00:00Z',startedAt:'2026-12-29T16:00:00Z',finishedAt:'2026-12-29T16:02:05Z',error:'Auth failed with Bearer eyJhbGciOiJIUzI1NiJ9.secret and sk-1234567890abcdef',attempts:[{number:1,status:'failed'},{number:2,status:'failed'}]},
+  {id:'run-1',agentId:'gm',routineId:'r1',conversationId:'gm',text:'SECRET PROMPT',threadId:'t-1',status:'completed',createdAt:'2026-12-29T15:00:00Z',startedAt:'2026-12-29T15:00:02Z',finishedAt:'2026-12-29T15:00:47Z',attempts:[{number:1,startedAt:'2026-12-29T15:00:02Z',status:'completed'}]},
+  {id:'run-2',agentId:'gm',routineId:'r1',conversationId:'thread:abc',status:'failed',createdAt:'2026-12-29T16:00:00Z',startedAt:'2026-12-29T16:01:00Z',finishedAt:'2026-12-29T16:02:05Z',error:'Auth failed https://user:pass@api.example.com?api_key=mysecret123 Bearer eyJhbGciOiJIUzI1NiJ9.secret sk-1234567890abcdef',attempts:[{number:1,startedAt:'2026-12-29T16:00:00Z',status:'failed'},{number:2,startedAt:'2026-12-29T16:01:00Z',status:'failed'}]},
   {id:'run-3',agentId:'general-manager',feedbackReview:'batch-1',conversationId:'general-manager',status:'running',createdAt:'2026-12-29T17:59:00Z',startedAt:'2026-12-29T17:59:30Z'},
-  {id:'run-4',agentId:'deleted-agent',routineId:'r2',conversationId:'deleted-agent',status:'interrupted',createdAt:'2026-12-29T14:00:00Z'}
+  {id:'run-4',agentId:'gm',routineId:'r1',conversationId:'gm',status:'completed',createdAt:'2026-12-29T14:00:00Z',startedAt:'2026-12-29T14:00:00Z',finishedAt:'2026-12-29T14:00:10Z'},
+  {id:'run-5',agentId:'gm',routineId:'r2',conversationId:'gm',status:'completed',createdAt:'2026-12-29T13:00:00Z',startedAt:'2026-12-29T13:00:00Z',finishedAt:'2026-12-29T13:00:15Z'}
  ];
  const runs=collectRoutineRuns({
   jobs,
-  routines:[{id:'r1',name:'Resumo diário'}],
-  messages:[{id:'m1',jobId:'run-1'},{id:'m2',jobId:'run-2'},{id:'m3',jobId:'run-4'}],
+  routines:[{id:'r1',name:'Resumo diário'},{id:'r2',name:'Relatório semanal'}],
+  messages:[{id:'m1',jobId:'run-1'},{id:'m2',jobId:'run-2'},{id:'m5',jobId:'run-5'}],
   agents:[{id:'gm',name:'GM'},{id:'general-manager',name:'General Manager'}],
   messageThreads:[{id:'thread:abc'}],
-  maxRuns:3,
-  now
+  maxPerRoutine:2,
+  maxRuns:10
  });
- assert.equal(runs.length,3);
- assert.deepEqual(runs.map(r=>r.id),['run-3','run-2','run-1']);
+ // r1 capped to 2 most recent (run-2, run-1), while r2 (run-5) and feedback (run-3) are preserved
+ assert.deepEqual(runs.map(r=>r.id),['run-3','run-2','run-1','run-5']);
  assert.equal(runs[0].routineId,'codexbot-feedback-review');
- assert.equal(runs[0].durationMs,30000);
+ // Active run keeps stable durationMs: null in snapshot, computed on display
+ assert.equal(runs[0].durationMs,null);
+ assert.equal(displayDurationMs(runs[0],now),30000);
  assert.equal(runs[0].hasConversation,false);
+ // Retry run uses first attempt startedAt (16:00:00 -> 16:02:05 = 125000ms)
  assert.equal(runs[1].durationMs,125000);
  assert.equal(runs[1].hasConversation,true);
  assert.equal(runs[1].conversationId,'thread:abc');
+ assert.equal(runs[1].messageId,'m2');
  assert.equal(runs[1].attemptsCount,2);
+ assert.ok(runs[1].error.includes('https://[redacted]@api.example.com'));
+ assert.ok(runs[1].error.includes('api_key=[redacted]'));
  assert.ok(runs[1].error.includes('Bearer [redacted]'));
  assert.ok(!runs[1].error.includes('sk-1234567890abcdef'));
- assert.equal(runs[2].durationMs,45000);
- assert.equal(runs[2].hasConversation,true);
  assert.equal('text' in runs[2],false);
  assert.equal('threadId' in runs[2],false);
 });
 
-test('filterRoutineRuns and summarizeRoutineRuns compute filters, success rate, and consecutive failures',()=>{
+test('filterRoutineRuns rejects future timestamps and summarizeRoutineRuns computes consecutive failures per routine',()=>{
  const now=Date.parse('2026-12-29T18:00:00Z');
  const runs=[
-  {id:'5',routineId:'r1',agentId:'gm',status:'running',createdAt:'2026-12-29T17:55:00Z',durationMs:5000},
+  {id:'future',routineId:'r1',agentId:'gm',status:'completed',createdAt:'2026-12-30T10:00:00Z',durationMs:5000},
+  {id:'5',routineId:'r1',agentId:'gm',status:'running',createdAt:'2026-12-29T17:55:00Z',startedAt:'2026-12-29T17:55:00Z',durationMs:null},
   {id:'4',routineId:'r1',agentId:'gm',status:'failed',createdAt:'2026-12-29T17:00:00Z',durationMs:20000,error:'Timeout'},
-  {id:'3',routineId:'r1',agentId:'gm',status:'failed',createdAt:'2026-12-29T12:00:00Z',durationMs:40000,error:'Network'},
-  {id:'2',routineId:'r1',agentId:'gm',status:'completed',createdAt:'2026-12-25T10:00:00Z',durationMs:60000},
-  {id:'1',routineId:'r2',agentId:'ops',status:'completed',createdAt:'2026-11-01T10:00:00Z',durationMs:10000}
+  {id:'3',routineId:'r2',agentId:'gm',status:'failed',createdAt:'2026-12-29T16:30:00Z',durationMs:10000,error:'Other routine'},
+  {id:'2',routineId:'r1',agentId:'gm',status:'completed',createdAt:'2026-12-29T12:00:00Z',durationMs:40000},
+  {id:'1',routineId:'r1',agentId:'gm',status:'failed',createdAt:'2026-12-25T10:00:00Z',durationMs:60000}
  ];
+ // Period filter excludes future timestamp
  assert.equal(filterRoutineRuns(runs,{routineId:'r1',period:'24h',now}).length,3);
- assert.equal(filterRoutineRuns(runs,{status:'failed',period:'7d',now}).length,2);
  assert.equal(filterRoutineRuns(runs,{status:'active',now}).length,1);
- assert.equal(filterRoutineRuns(runs,{agentId:'ops',period:'30d',now}).length,0);
 
- const summary=summarizeRoutineRuns(filterRoutineRuns(runs,{routineId:'r1',now}));
- assert.equal(summary.total,4);
- assert.equal(summary.terminal,3);
- assert.equal(summary.completed,1);
- assert.equal(summary.failed,2);
- assert.equal(summary.active,1);
- assert.equal(summary.successRate,33);
- assert.equal(summary.consecutiveFailures,2);
- assert.equal(summary.avgDurationMs,40000);
- assert.equal(formatDuration(summary.avgDurationMs),'40s');
+ // Multi-routine summary computes consecutive failures per routine (max(1, 1) = 1, NOT 2)
+ const overview=summarizeRoutineRuns(filterRoutineRuns(runs,{period:'7d',now}));
+ assert.equal(overview.consecutiveFailures,1);
+ assert.equal(overview.successRate,25);
  assert.equal(formatDuration(125000),'2m 5s');
  assert.equal(formatDuration(null),'—');
  assert.equal(sanitizeErrorText('   '),null);
 });
 
-test('renderRoutineSummaryStrip and renderRoutineHistoryPanel render metrics, errors, filters, and conversation link',()=>{
+test('renderRoutineSummaryStrip and renderRoutineHistoryPanel work with real el() contract and keep KPIs accurate under status filter',()=>{
  const {el,button}=makeDom();
+ const now=Date.parse('2026-12-29T18:00:00Z');
  const runs=[
-  {id:'r-fail',routineId:'r1',routineName:'Resumo',agentId:'gm',conversationId:'gm',hasConversation:true,status:'failed',createdAt:'2026-12-29T17:00:00Z',durationMs:12000,error:'Erro de rede',attemptsCount:2},
-  {id:'r-ok',routineId:'r1',routineName:'Resumo',agentId:'gm',conversationId:null,hasConversation:false,status:'completed',createdAt:'2026-12-29T16:00:00Z',durationMs:8000,error:null,attemptsCount:1}
+  {id:'r-fail-2',routineId:'r1',routineName:'Resumo',agentId:'gm',conversationId:'gm',messageId:'m-fail-2',hasConversation:true,status:'failed',createdAt:'2026-12-29T17:00:00Z',durationMs:12000,error:'Erro de rede',attemptsCount:2},
+  {id:'r-ok',routineId:'r1',routineName:'Resumo',agentId:'gm',conversationId:null,messageId:null,hasConversation:false,status:'completed',createdAt:'2026-12-29T16:00:00Z',durationMs:8000,error:null,attemptsCount:1},
+  {id:'r-fail-1',routineId:'r1',routineName:'Resumo',agentId:'gm',conversationId:'gm',messageId:'m-fail-1',hasConversation:true,status:'failed',createdAt:'2026-12-29T15:00:00Z',durationMs:10000,error:'Erro antigo',attemptsCount:1}
  ];
- const strip=renderRoutineSummaryStrip(runs,{el});
+ const strip=renderRoutineSummaryStrip(runs,{el,now});
  assert.ok(strip.text().includes('Falhou'));
- assert.ok(strip.text().includes('50%'));
+ assert.ok(strip.text().includes('33%'));
  assert.ok(strip.text().includes('1 falhas consecutivas'));
 
  let changedFilter=null;
- let openedConversation=null;
+ let opened=null;
+ // Filtering list by status='failed' must NOT turn interleaved failures into 2 consecutive failures
  const panel=renderRoutineHistoryPanel({
   runs,
   agents:[{id:'gm',name:'GM'}],
-  filters:{scope:'agent',status:'all',period:'all'},
+  filters:{scope:'agent',status:'failed',period:'all'},
   routineId:'all',
   agentId:'gm',
   showScopeFilter:true,
   onFilterChange:next=>{changedFilter=next;},
-  onOpenConversation:id=>{openedConversation=id;},
+  onOpenConversation:(id,run)=>{opened={id,messageId:run.messageId};},
   el,
   button,
-  now:Date.parse('2026-12-29T18:00:00Z')
+  now
  });
+ assert.ok(panel.text().includes('Taxa de sucesso 33%'));
+ assert.ok(panel.text().includes('Falhas consecutivas 1'));
  assert.ok(panel.text().includes('Erro de rede'));
  const openButtons=findAll(panel,n=>n.tag==='button'&&n.text().includes('Abrir conversa'));
- assert.equal(openButtons.length,1);
+ assert.equal(openButtons.length,2);
  openButtons[0].attrs.onclick();
- assert.equal(openedConversation,'gm');
+ assert.deepEqual(opened,{id:'gm',messageId:'m-fail-2'});
 
  const selects=findAll(panel,n=>n.tag==='select');
  assert.equal(selects.length,3);
- selects[1].value='failed';
- selects[1].onchange();
- assert.deepEqual(changedFilter,{scope:'agent',status:'failed',period:'all'});
+ selects[2].value='24h';
+ selects[2].onchange();
+ assert.deepEqual(changedFilter,{scope:'agent',status:'failed',period:'24h'});
 });
 
 test('server.mjs serves routine-history.mjs and exposes routineRuns in snapshot',()=>{
