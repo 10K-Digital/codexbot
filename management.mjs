@@ -1,4 +1,5 @@
 import {isImportedWrapper,inlineImportedInstructions} from './imported-skills.mjs';
+import {writeJsonAtomic} from './lib.mjs';
 import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';
 const nativeIds=new Set(['codexbot-feedback-review']);
 export const isNativeSkill=s=>!!s&&(nativeIds.has(s.id)||s.native===true);
@@ -10,7 +11,7 @@ export function resolveTargets(text,agents,defaultIds){
  return hits.size?[...hits]:[...new Set(defaultIds)];
 }
 export function management({catalog,state,root,persist,byAgent,resetAgent}){
- const catalogFile=path.join(root,'.private/catalog.json');const save=()=>{fs.writeFileSync(catalogFile+'.tmp',JSON.stringify(catalog,null,2),{mode:0o600});fs.renameSync(catalogFile+'.tmp',catalogFile);};
+ const catalogFile=path.join(root,'.private/catalog.json');const save=()=>writeJsonAtomic(catalogFile,catalog);
  const text=(v,max)=>{if(typeof v!=='string'||!v.trim()||v.length>max)throw Error('Texto inválido.');return v.trim();};
  function agent(b){const name=text(b.name,80),description=text(b.description,32000);let existing=b.id?catalog.agents.find(a=>a.id===b.id):null;if(b.id&&!existing)throw Error('Agente não encontrado.');
  let id=existing?.id||slug(name)||'agente-'+randomUUID().slice(0,8);if(!existing&&catalog.deletedAgents?.some(a=>a.id===id))id+='-'+randomUUID();if(!existing&&byAgent.has(id))throw Error('Já existe um agente com esse nome.');
