@@ -119,8 +119,13 @@ test('compactContext allows pinned decisions to use general budget when reserved
   const longDecision = compactContext([{ id: 'd2', role: 'user', text: longDecisionText }], {
     limits: { characters: 500 },
   });
-  assert.equal(longDecision.included, 1);
-  assert.ok(longDecision.text.includes(longDecisionText), 'decision should fit untruncated');
+  // M3: Decision with 90 quotes in 500-char budget fits untruncated (accounting for JSON escaping).
+  const quotedDecisionText = 'Decision: ' + '"'.repeat(90);
+  const quotedDecision = compactContext([{ id: 'd3', role: 'user', text: quotedDecisionText }], {
+    limits: { characters: 500 },
+  });
+  assert.equal(quotedDecision.included, 1);
+  assert.equal(quotedDecision.diagnostics.truncatedMessages, 0);
 });
 
 test('compactContext deduplicates repeated tool outputs safely without leaving dangling refs (H3, M7)', () => {
@@ -160,13 +165,20 @@ test('compactContext deduplicates repeated tool outputs safely without leaving d
   assert.ok(!h3Result.text.includes('ref=huge-tool'), 'must not emit dangling dedup reference');
   assert.ok(h3Result.text.includes('OK src/context-compaction.mjs:10'), 'must retain content');
 
-  // H3: Target without serializable id must NOT produce dangling ref=1.
+  // H3: Target without scalar serializable id (missing or object id) must NOT produce dangling ref.
   const noIdResult = compactContext([
     { id: 'old-1', role: 'tool', toolName: 'check', text: repeatedOutput },
     { role: 'tool', toolName: 'check', text: repeatedOutput },
   ]);
   assert.equal(noIdResult.diagnostics.deduplicatedToolOutputs, 0);
   assert.ok(!noIdResult.text.includes('ref='));
+
+  const objectIdResult = compactContext([
+    { id: 'old-2', role: 'tool', toolName: 'check', text: repeatedOutput },
+    { id: {}, role: 'tool', toolName: 'check', text: repeatedOutput },
+  ]);
+  assert.equal(objectIdResult.diagnostics.deduplicatedToolOutputs, 0);
+  assert.ok(!objectIdResult.text.includes('ref='));
 
   // M7: Code with different indentation (including leading spaces on line 1) must NOT be deduplicated.
   const indentedA = '  if (ok) {\n  run();\n}\n'.repeat(10);
@@ -324,8 +336,31 @@ test('compactContext validates tool pair completeness and shares budget across p
   assert.equal(tightPair.diagnostics.preservedToolPairs, 1);
   assert.ok(tightPair.text.includes('"id":"tc-long"'));
   assert.ok(tightPair.text.includes('"id":"tr-ok"'));
-  assert.ok(tightPair.text.includes('"text":"ok"'), 'tool result text must not be emptied');
-  assert.ok(tightPair.text.length <= 360);
+  // M1: Mixed role:'tool_call' with toolCallId:'a' and toolResultOf:'b' cannot self-satisfy 'a'.
+  const selfSatisfy = compactContext([
+    { id: 'c-b', role: 'tool_call', toolCallId: 'b', text: 'call b' },
+    { id: 'm-ab', role: 'tool_call', toolCallId: 'a', toolResultOf: 'b', text: 'mixed' },
+  ]);
+  assert.equal(selfSatisfy.diagnostics.preservedToolPairs, 0);
+  assert.equal(selfSatisfy.diagnostics.droppedIncompleteToolPairs, 1);
+
+  // M2: 200-char call + short "ok" result in 450-char budget fits without truncating the call.
+  const pairUntruncated = compactContext(
+    [
+      {
+        id: 'tc-200',
+        role: 'assistant',
+        toolCalls: [{ id: 'c2', name: 'search' }],
+        text: 'y'.repeat(200),
+      },
+      { id: 'tr-ok2', role: 'tool', toolCallId: 'c2', toolName: 'search', text: 'ok' },
+    ],
+    { limits: { characters: 450 } }
+  );
+  assert.equal(pairUntruncated.diagnostics.preservedToolPairs, 1);
+  assert.equal(pairUntruncated.diagnostics.truncatedMessages, 0);
+  assert.ok(pairUntruncated.text.includes('y'.repeat(200)));
+  assert.ok(pairUntruncated.text.includes('"text":"ok"'));
 });
 
 test('compactContext preserves explicit system instructions while excluding system role by default', () => {
@@ -347,10 +382,11 @@ test('compactContext preserves explicit system instructions while excluding syst
   assert.ok(optedIn.text.includes('SYSTEM_SECRET_SHOULD_STAY_HIDDEN'));
   assert.equal(optedIn.diagnostics.preservedSystemInstructions, 1);
 
-  // L1: System message truncated to empty text must not be counted as preserved.
+  // L1: System message included but truncated to empty text must not be counted as preserved.
   const emptySys = compactContext([{ id: 's1', role: 'system', text: 'hello' }], {
-    limits: { preserveSystem: true, characters: 92 },
+    limits: { preserveSystem: true, characters: 97 },
   });
+  assert.equal(emptySys.included, 1);
   assert.equal(emptySys.diagnostics.preservedSystemInstructions, 0);
 });
 

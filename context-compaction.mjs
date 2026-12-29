@@ -258,19 +258,25 @@ function getToolRoleIds(msg, cls) {
     if (typeof id === 'string' && id && !arr.includes(id)) arr.push(id);
   };
 
+  const isExplicitCall = msg.role === 'tool_call' || msg.type === 'tool_call';
+  const isExplicitResult =
+    msg.role === 'tool' || msg.role === 'tool_result' || msg.type === 'tool_result';
+
   if (Array.isArray(msg.toolCalls)) {
     for (const tc of msg.toolCalls) {
       if (tc) pushUnique(callIds, tc.id);
     }
   }
-  if (msg.role === 'tool_call' || msg.type === 'tool_call') {
+  if (isExplicitCall) {
     pushUnique(callIds, msg.toolCallId);
     pushUnique(callIds, msg.callId);
   }
   if (cls.isToolResult) {
     pushUnique(resultIds, msg.toolResultOf);
-    pushUnique(resultIds, msg.toolCallId);
-    pushUnique(resultIds, msg.callId);
+    if (isExplicitResult && !isExplicitCall) {
+      pushUnique(resultIds, msg.toolCallId);
+      pushUnique(resultIds, msg.callId);
+    }
   }
 
   const allIds = [...new Set([...callIds, ...resultIds])];
@@ -278,14 +284,16 @@ function getToolRoleIds(msg, cls) {
 }
 
 function hashToolOutput(toolName, text) {
-  // Normalize line endings and trailing whitespace per line while preserving leading indentation.
+  // Normalize line endings and trailing whitespace per line in O(n) time, preserving leading indentation.
   const lines = toSafeText(text)
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) => line.trimEnd());
-  while (lines.length > 0 && lines[0] === '') lines.shift();
-  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  const normalized = lines.join('\n');
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start] === '') start++;
+  while (end > start && lines[end - 1] === '') end--;
+  const normalized = lines.slice(start, end).join('\n');
   return createHash('sha256')
     .update(`${toSafeText(toolName)}\0${normalized}`)
     .digest('hex')
@@ -458,9 +466,8 @@ export function compactContext(messages, options = {}) {
       const existing = latestByHash.get(hash);
       if (!existing) {
         const hasSerializableId =
-          item.msg.id !== undefined &&
-          item.msg.id !== null &&
-          String(item.msg.id).trim() !== '';
+          (typeof item.msg.id === 'string' && item.msg.id.trim() !== '') ||
+          (typeof item.msg.id === 'number' && Number.isFinite(item.msg.id));
         if (hasSerializableId) {
           latestByHash.set(hash, { order: item.order, id: String(item.msg.id) });
         }
@@ -528,11 +535,18 @@ export function compactContext(messages, options = {}) {
 
       for (const o of compOrders) visitedOrders.add(o);
 
-      // Every toolCallId in the component must have at least one call and one result.
+      // Every toolCallId in the component must have a call and a distinct result message.
       let complete = true;
       for (const id of compIds) {
         const bucket = idToItems.get(id);
         if (!bucket || bucket.calls.length === 0 || bucket.results.length === 0) {
+          complete = false;
+          break;
+        }
+        const hasDistinctPair = bucket.calls.some((c) =>
+          bucket.results.some((r) => r.order !== c.order)
+        );
+        if (!hasDistinctPair) {
           complete = false;
           break;
         }
@@ -683,41 +697,51 @@ export function compactContext(messages, options = {}) {
     const availableForMembers = budgetLimit - separatorCost;
     if (availableForMembers <= 0) return false;
 
-    // Compute minimum serialized overhead + minimum text reserve for each member.
+    // Compute minimum serialized overhead + accurate full size estimates for each member.
     const overheads = unit.members.map((m) => JSON.stringify(buildBasePayload(m.msg)).length);
     const totalOverhead = overheads.reduce((sum, v) => sum + v, 0);
     if (totalOverhead > availableForMembers) return false;
+
+    const fullSizes = unit.members.map((m, i) => {
+      const escapedLen = JSON.stringify(toSafeText(m.msg.text).slice(0, limits.perMessage)).length - 2;
+      return overheads[i] + escapedLen;
+    });
+
     // In Pass 1 (pinned cap), avoid truncating a pinned unit if general budget has more room.
     if (countAsPinned) {
-      const fullEstimate = unit.members.reduce(
-        (sum, m, i) => sum + overheads[i] + Math.min(toSafeText(m.msg.text).length, limits.perMessage),
-        0
-      );
+      const fullEstimate = fullSizes.reduce((sum, v) => sum + v, 0);
       if (availableForMembers < fullEstimate && remainingBudget > budgetLimit) return false;
     }
 
-    const minTextReserves = unit.members.map((m) =>
-      Math.min(toSafeText(m.msg.text).length, 24)
+    const minTextReserves = unit.members.map((m, i) =>
+      Math.min(fullSizes[i] - overheads[i], 24)
     );
     const renderedMembers = [];
     let usedChars = 0;
     let remainingOverhead = totalOverhead;
     let remainingTextReserve = minTextReserves.reduce((sum, v) => sum + v, 0);
+    let remainingFullNeed = fullSizes.reduce((sum, v) => sum + v, 0);
 
     for (let idx = 0; idx < unit.members.length; idx++) {
       const member = unit.members[idx];
       remainingOverhead -= overheads[idx];
       remainingTextReserve -= minTextReserves[idx];
+      remainingFullNeed -= fullSizes[idx];
       const membersLeft = unit.members.length - idx;
+      const reserveForRest = Math.min(remainingFullNeed, remainingOverhead + remainingTextReserve);
       const maxAllowedForMember = Math.max(
         overheads[idx],
-        availableForMembers - usedChars - remainingOverhead - remainingTextReserve
+        availableForMembers - usedChars - reserveForRest
       );
       const fairShare = Math.floor((availableForMembers - usedChars) / membersLeft);
+      const generousTarget = availableForMembers - usedChars - remainingFullNeed;
       const memberBudget =
         unit.members.length > 1
-          ? Math.min(maxAllowedForMember, Math.max(overheads[idx] + minTextReserves[idx], fairShare))
-          : Math.min(maxAllowedForMember, Math.max(overheads[idx], fairShare));
+          ? Math.min(
+              maxAllowedForMember,
+              Math.max(overheads[idx] + minTextReserves[idx], fairShare, generousTarget)
+            )
+          : maxAllowedForMember;
 
       // Only use dedup stub if the target full output is already selected (or in this same unit).
       const canDedup =
