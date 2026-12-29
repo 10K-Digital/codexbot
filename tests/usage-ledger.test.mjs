@@ -476,6 +476,17 @@ test('regression: missing cachedInputTokens, total-only pricing, duration baseli
     ];
     const { anomalies } = detectAnomalies(sparseDurations);
     assert.equal(anomalies.some((a) => a.type === 'duration_spike'), false);
+
+    // Cross-writer idempotency with maxRotatedFiles: 0 and equal-sized replacement
+    const zeroRotPath = path.join(dir, 'zero-rot.jsonl');
+    const w1 = createUsageLedger({ filePath: zeroRotPath, maxFileBytes: 260, maxRotatedFiles: 0 });
+    const w2 = createUsageLedger({ filePath: zeroRotPath, maxFileBytes: 260, maxRotatedFiles: 0 });
+    w1.record({ eventId: 'id-001', timestamp: '2026-12-29T10:00:00.000Z', model: 'm1', inputTokens: 10, outputTokens: 5, durationMs: 100 });
+    // Trigger truncate+replace with equal-sized event via w2
+    w2.record({ eventId: 'id-002', timestamp: '2026-12-29T10:00:01.000Z', model: 'm1', inputTokens: 10, outputTokens: 5, durationMs: 100 });
+    // w1 must see id-002 even though inode/size/ms may match
+    const dupCheck = w1.record({ eventId: 'id-002', timestamp: '2026-12-29T10:00:01.000Z', model: 'm1', inputTokens: 10, outputTokens: 5, durationMs: 100 });
+    assert.equal(dupCheck.duplicate, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -10,7 +10,6 @@ const MAX_ROTATED_FILES_LIMIT = 1000;
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES = 5;
 const DEFAULT_BUCKET_MS = 60 * 60 * 1000;
-const LOCK_STALE_MS = 30_000;
 const LOCK_RETRY_LIMIT = 200;
 
 // Strict identifier format: no whitespace, prose, or control characters
@@ -305,56 +304,6 @@ export function readUsageLedger(filePath, options = {}) {
   return withFileLock(lockPath, () => readUsageLedgerUnlocked(resolved, options));
 }
 
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && err.code === 'EPERM');
-  }
-}
-
-function tryBreakStaleLock(lockPath) {
-  let fd = null;
-  let stat;
-  let raw;
-  try {
-    fd = fs.openSync(lockPath, 'r');
-    stat = fs.fstatSync(fd);
-    raw = fs.readFileSync(fd, 'utf8').trim();
-  } catch {
-    return;
-  } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-    }
-  }
-
-  // Only consider locks older than LOCK_STALE_MS so a freshly acquired lock is never touched
-  if (Date.now() - stat.mtimeMs <= LOCK_STALE_MS) {
-    return;
-  }
-
-  const [pidStr] = raw.split(':');
-  const ownerPid = Number(pidStr);
-  // Never break a lock owned by a live process
-  if (Number.isInteger(ownerPid) && ownerPid > 0 && isProcessAlive(ownerPid)) {
-    return;
-  }
-
-  // Verify the path still points to the exact same inode before unlinking
-  try {
-    const currentStat = fs.lstatSync(lockPath);
-    if (currentStat.ino !== stat.ino || currentStat.dev !== stat.dev) {
-      return;
-    }
-    fs.unlinkSync(lockPath);
-  } catch {
-    // ignore if already removed
-  }
-}
-
 function withFileLock(lockPath, fn) {
   const token = `${process.pid}:${crypto.randomUUID()}`;
   const tmpPath = `${lockPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
@@ -370,7 +319,6 @@ function withFileLock(lockPath, fn) {
         break;
       } catch (err) {
         if (!err || err.code !== 'EEXIST') throw err;
-        tryBreakStaleLock(lockPath);
         const sab = new SharedArrayBuffer(4);
         Atomics.wait(new Int32Array(sab), 0, 0, 5);
       }
@@ -411,20 +359,6 @@ function fileNeedsLeadingNewline(filePath) {
   }
 }
 
-function computeLedgerFingerprint(filePath, maxRotatedFiles) {
-  const files = listLedgerFiles(filePath, maxRotatedFiles);
-  return files
-    .map((f) => {
-      try {
-        const st = fs.statSync(f);
-        return `${f}:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}`;
-      } catch {
-        return `${f}:missing`;
-      }
-    })
-    .join('|');
-}
-
 /**
  * Creates a local append-only usage ledger with validation, cross-writer
  * idempotency, size-based rotation, and truncated-line recovery.
@@ -451,18 +385,14 @@ export function createUsageLedger(options) {
   );
 
   let seenIds = new Set();
-  let lastFingerprint = null;
 
-  function refreshIndexFromDisk() {
-    const fp = computeLedgerFingerprint(filePath, maxRotatedFiles);
-    if (fp === lastFingerprint) return;
+  function loadRetainedIdsFromDisk() {
     const nextIds = new Set();
     const { events } = readUsageLedgerUnlocked(filePath, { maxRotatedFiles });
     for (const event of events) {
       nextIds.add(event.eventId);
     }
     seenIds = nextIds;
-    lastFingerprint = fp;
   }
 
   function rotateIfNeeded(incomingBytes) {
@@ -493,7 +423,6 @@ export function createUsageLedger(options) {
   }
 
   function appendEventLocked(event) {
-    refreshIndexFromDisk();
     if (seenIds.has(event.eventId)) {
       return { recorded: false, duplicate: true, rotated: false, event };
     }
@@ -516,11 +445,9 @@ export function createUsageLedger(options) {
     }
     if (rotated) {
       // Re-sync retained IDs after pruning oldest rotated file
-      lastFingerprint = null;
-      refreshIndexFromDisk();
+      loadRetainedIdsFromDisk();
     } else {
       seenIds.add(event.eventId);
-      lastFingerprint = computeLedgerFingerprint(filePath, maxRotatedFiles);
     }
 
     return { recorded: true, duplicate: false, rotated, event };
@@ -529,7 +456,10 @@ export function createUsageLedger(options) {
   function record(rawEvent) {
     const event = normalizeUsageEvent(rawEvent);
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    return withFileLock(lockPath, () => appendEventLocked(event));
+    return withFileLock(lockPath, () => {
+      loadRetainedIdsFromDisk();
+      return appendEventLocked(event);
+    });
   }
 
   function recordBatch(rawEvents) {
@@ -539,6 +469,7 @@ export function createUsageLedger(options) {
     const normalized = rawEvents.map((raw) => normalizeUsageEvent(raw));
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     return withFileLock(lockPath, () => {
+      loadRetainedIdsFromDisk();
       const results = [];
       let recordedCount = 0;
       let duplicateCount = 0;
