@@ -47,6 +47,7 @@ export function createAttachmentQueue({
   upload,
   onRemoveRemote = null,
   onChange = () => {},
+  onProgress = null,
   onAnnouncement = () => {},
 } = {}) {
   if (typeof upload !== 'function') throw new TypeError('upload transport is required');
@@ -123,7 +124,8 @@ export function createAttachmentQueue({
             const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
             if (clamped !== item.progress) {
               item.progress = clamped;
-              notify();
+              if (typeof onProgress === 'function') onProgress(item);
+              else notify();
             }
           },
         }),
@@ -213,6 +215,8 @@ export function createAttachmentQueue({
     if (!list) return false;
     const item = list.find((entry) => entry.itemId === itemId);
     if (!item || item.status !== 'error' || !item.file) return false;
+    const activeOrDoneCount = list.filter((entry) => entry.status !== 'error').length;
+    if (activeOrDoneCount >= maxFiles) return false;
     item.status = 'queued';
     item.progress = 0;
     item.error = null;
@@ -240,6 +244,16 @@ export function createAttachmentQueue({
     notify();
     drain();
     return true;
+  }
+
+  function removeSent(target, ids) {
+    const list = byTarget.get(target);
+    if (!list || !Array.isArray(ids) || !ids.length) return;
+    const idSet = new Set(ids);
+    const next = list.filter((item) => !(item.status === 'done' && item.attachment && idSet.has(item.attachment.id)));
+    if (next.length) byTarget.set(target, next);
+    else byTarget.delete(target);
+    notify();
   }
 
   function clearConversation(target) {
@@ -287,6 +301,7 @@ export function createAttachmentQueue({
     cancel,
     retry,
     remove,
+    removeSent,
     clearConversation,
     items,
     readyAttachments,

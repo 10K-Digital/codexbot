@@ -54,3 +54,27 @@ test('preview cache hits on unchanged file, invalidates on update, evicts LRU, a
  ac.abort();
  await assert.rejects(load('c.txt',ac.signal),err=>err.name==='AbortError');
 });
+test('preview cache enforces TTL, maxBytes budget, and authorization before cache hit',async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'preview-ttl-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));const workspace=path.join(root,'agent');await fs.mkdir(workspace);
+ let clock=1000;
+ const cache=createFilePreviewCache({maxEntries:5,maxBytes:12,ttlMs:500,now:()=>clock});
+ await fs.writeFile(path.join(workspace,'one.txt'),'12345678');
+ await fs.writeFile(path.join(workspace,'two.txt'),'abcdefgh');
+ const load=target=>previewMessageFile({workspace,target,cache,message:{text:`[f](<${target}>)`}});
+
+ const first=await load('one.txt');
+ assert.equal(first.cached,undefined);
+ assert.equal((await load('one.txt')).cached,true);
+
+ // Authorization is still enforced even when file is already cached
+ await assert.rejects(previewMessageFile({workspace,target:'one.txt',cache,message:{text:'no link here'}}),/vinculado/);
+
+ // TTL expiration invalidates cached entry
+ clock+=600;
+ assert.equal((await load('one.txt')).cached,undefined);
+
+ // maxBytes budget evicts older entry (8 + 8 > 12)
+ await load('two.txt');
+ assert.equal(cache.stats().entries,1);
+ assert.equal(cache.stats().bytes,8);
+});

@@ -18,5 +18,5 @@
 - Trocar rapidamente de prévia ou fechar o modal aborta requisições em andamento (`AbortController`) e revoga `ObjectURL`s ao despejar do cache ou encerrar a página (`pagehide`).
 
 ## Acessibilidade por Teclado
-- Bandeja de anexos: navegue entre cartões com `ArrowLeft` / `ArrowRight` e pressione `Delete` ou `Backspace` em um cartão focado para cancelar ou remover.
-- Modal de pré-visualização: `Escape` fecha o modal e devolve o foco ao link que abriu a prévia; leitores de tela recebem atualizações de status via `aria-live="polite"` e erros via `role="alert"`.
+- Bandeja de anexos: navegue entre cartões com `ArrowLeft` / `ArrowRight` e pressione `Delete` em um cartão focado para cancelar ou remover (desabilitado durante o envio da mensagem).
+- Modal de pré-visualização: `Escape` fecha o modal; leitores de tela recebem atualizações de status via `role="status"` e erros via `role="alert"`.

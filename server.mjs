@@ -296,7 +296,12 @@ const server=http.createServer(async(req,res)=>{
    if(req.method==='POST'&&url.pathname==='/api/voice/transcribe')return send(200,await voice.transcribe(req,url.searchParams.get('lang')));
    if(req.method==='POST'&&url.pathname==='/api/uploads'){const ac=new AbortController(),onAbort=()=>{if(!res.writableEnded)ac.abort();};req.on('aborted',onAbort);res.on('close',onAbort);const contentLength=req.headers['content-length'];const expectedSize=contentLength!==undefined&&/^\d+$/.test(String(contentLength).trim())?Number(contentLength):null;try{return send(201,await attachments.upload(req,url.searchParams.get('name'),'owner',{signal:ac.signal,expectedSize}));}finally{req.off('aborted',onAbort);res.off('close',onAbort);}}
    const uploadRoute=/^\/api\/uploads\/([a-f0-9-]+)$/.exec(url.pathname);
-   if(uploadRoute&&req.method==='DELETE'){try{return send(200,{ok:true,removed:attachments.remove(uploadRoute[1],'owner')});}catch(e){return send(404,{error:e.message});}}
+   if(uploadRoute&&req.method==='DELETE'){
+    const id=uploadRoute[1];
+    const referenced=state.jobs.some(j=>Array.isArray(j.attachmentIds)&&j.attachmentIds.includes(id))||state.messages.some(m=>Array.isArray(m.attachments)&&m.attachments.some(a=>a?.id===id));
+    if(referenced)return send(409,{error:'Este anexo já está vinculado a uma mensagem.'});
+    try{return send(200,{ok:true,removed:attachments.remove(id,'owner')});}catch(e){return send(404,{error:e.message});}
+   }
    if(req.method==='GET'&&url.pathname==='/api/push/config')return send(200,{publicKey:push.publicKey,...push.status()});
    if(req.method==='GET'&&url.pathname==='/api/skill'){const s=catalog.skills.find(s=>s.id===url.searchParams.get('id'));if(!s)return send(404,{error:'Skill não encontrada'});if(isNativeSkill(s))return send(403,{error:'As instruções de skills nativas são gerenciadas pelo sistema.'});return send(200,manage.readSkill(s.id));}
    if(req.method!=='POST')return send(405,{error:'Método não permitido'});const b=await body(req);
