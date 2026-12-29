@@ -1461,3 +1461,42 @@ Object.assign(messages,{'Skill nativa':{en:'Built-in skill',es:'Skill nativa'},'
 Object.assign(messages,{"Clipboard compartilhado": {"en": "Shared clipboard", "es": "Portapapeles compartido"}, "Texto para copiar ou colar": {"en": "Text to copy or paste", "es": "Texto para copiar o pegar"}, "Aguarde a transferência atual.": {"en": "Wait for the current transfer.", "es": "Espera la transferencia actual."}, "Use o campo abaixo para copiar ou colar manualmente.": {"en": "Use the field below to copy or paste manually.", "es": "Usa el campo de abajo para copiar o pegar manualmente."}, "Texto copiado para este dispositivo.": {"en": "Text copied to this device.", "es": "Texto copiado a este dispositivo."}, "Texto colado no navegador.": {"en": "Text pasted into the browser.", "es": "Texto pegado en el navegador."}, "Copiar seleção": {"en": "Copy selection", "es": "Copiar selección"}, "Colar no navegador": {"en": "Paste into browser", "es": "Pegar en el navegador"}, "Receber clipboard do Mac": {"en": "Get Mac clipboard", "es": "Recibir portapapeles del Mac"}, "Selecionar tudo": {"en": "Select all", "es": "Seleccionar todo"}, "Copiar este texto": {"en": "Copy this text", "es": "Copiar este texto"}, "Colar este texto no navegador": {"en": "Paste this text into browser", "es": "Pegar este texto en el navegador"}, "Limpar campo": {"en": "Clear field", "es": "Limpiar campo"}, "Somente texto. As transferências usam o clipboard do Mac e acontecem apenas quando você copia ou cola.": {"en": "Text only. Transfers use the Mac clipboard and happen only when you copy or paste.", "es": "Solo texto. Las transferencias usan el portapapeles del Mac y ocurren solo al copiar o pegar."}, "Cole texto; imagens e arquivos não são suportados neste clipboard.": {"en": "Paste text; images and files are not supported by this clipboard.", "es": "Pega texto; este portapapeles no admite imágenes ni archivos."}, "O clipboard aceita até 100 KB de texto.": {"en": "The clipboard accepts up to 100 KB of text.", "es": "El portapapeles admite hasta 100 KB de texto."}, "O clipboard do Mac não respondeu.": {"en": "The Mac clipboard did not respond.", "es": "El portapapeles del Mac no respondió."}, "Não foi possível acessar o clipboard do Mac.": {"en": "Could not access the Mac clipboard.", "es": "No se pudo acceder al portapapeles del Mac."}, "Não foi possível escrever no clipboard do Mac.": {"en": "Could not write to the Mac clipboard.", "es": "No se pudo escribir en el portapapeles del Mac."}});
 
 Object.assign(messages,{'Com a tela focada: Ctrl/Cmd+C para copiar, Ctrl/Cmd+V para colar e Ctrl/Cmd+A para selecionar tudo.':{en:'With the screen focused: Ctrl/Cmd+C to copy, Ctrl/Cmd+V to paste, and Ctrl/Cmd+A to select all.',es:'Con la pantalla enfocada: Ctrl/Cmd+C para copiar, Ctrl/Cmd+V para pegar y Ctrl/Cmd+A para seleccionar todo.'}});
+
+
+Object.assign(messages,{
+  "Exportar conversas":{"en":"Export conversations","es":"Exportar conversaciones"},
+  "Exportação local: o arquivo é gerado e baixado diretamente no seu navegador, sem envio externo.":{"en":"Local export: the file is generated and downloaded directly in your browser, with no external upload.","es":"Exportación local: el archivo se genera y descarga directamente en tu navegador, sin envío externo."},
+  "Conversas para exportar":{"en":"Conversations to export","es":"Conversaciones para exportar"},
+  "Apenas atual":{"en":"Current only","es":"Solo actual"},
+  "Selecionar todas":{"en":"Select all","es":"Seleccionar todas"},
+  "Intervalo de mensagens":{"en":"Message range","es":"Rango de mensajes"},
+  "Exportar apenas um intervalo de mensagens":{"en":"Export only a message range","es":"Exportar solo un rango de mensajes"},
+  "Mensagem inicial":{"en":"Start message","es":"Mensaje inicial"},
+  "Mensagem final":{"en":"End message","es":"Mensaje final"},
+  "De":{"en":"From","es":"Desde"},
+  "Até":{"en":"To","es":"Hasta"},
+  "Formato":{"en":"Format","es":"Formato"},
+  "HTML autocontido (.html)":{"en":"Self-contained HTML (.html)","es":"HTML autocontenido (.html)"},
+  "Opções":{"en":"Options","es":"Opciones"},
+  "Ocultar segredos e credenciais (recomendado)":{"en":"Hide secrets and credentials (recommended)","es":"Ocultar secretos y credenciales (recomendado)"},
+  "Incluir anexos (metadados)":{"en":"Include attachments (metadata)","es":"Incluir adjuntos (metadatos)"},
+  "Incluir saídas de ferramentas e delegações":{"en":"Include tool outputs and delegations","es":"Incluir salidas de herramientas y delegaciones"},
+  "Prévia da exportação":{"en":"Export preview","es":"Vista previa de la exportación"},
+  "Gerando prévia…":{"en":"Generating preview…","es":"Generando vista previa…"},
+  "Atualizar prévia":{"en":"Refresh preview","es":"Actualizar vista previa"},
+  "Baixar arquivo":{"en":"Download file","es":"Descargar archivo"},
+  "Arquivo exportado: {name}":{"en":"Exported file: {name}","es":"Archivo exportado: {name}"},
+  " · {count} segredo(s) ocultado(s)":{"en":" · {count} secret(s) redacted","es":" · {count} secreto(s) ocultado(s)"},
+  "{conversations} conversa(s) · {messages} mensagem(ns) · {size}{redacted}":{"en":"{conversations} conversation(s) · {messages} message(s) · {size}{redacted}","es":"{conversations} conversación(es) · {messages} mensaje(s) · {size}{redacted}"},
+  "prévia truncada; o arquivo baixado contém tudo":{"en":"preview truncated; the downloaded file contains everything","es":"vista previa truncada; el archivo descargado contiene todo"},
+  "Selecione pelo menos uma conversa para exportar.":{"en":"Select at least one conversation to export.","es":"Selecciona al menos una conversación para exportar."},
+  "Formato de exportação inválido.":{"en":"Invalid export format.","es":"Formato de exportación no válido."},
+  "Intervalo de mensagens inválido.":{"en":"Invalid message range.","es":"Rango de mensajes no válido."},
+  "O tamanho da exportação excede o limite permitido. Reduza o intervalo ou o número de conversas.":{"en":"Export size exceeds the allowed limit. Reduce the message range or number of conversations.","es":"El tamaño de la exportación supera el límite permitido. Reduce el rango o el número de conversaciones."},
+  "Não foi possível gerar a exportação.":{"en":"Could not generate the export.","es":"No se pudo generar la exportación."},
+  "Agente":{"en":"Agent","es":"Agente"},
+  "Canal":{"en":"Channel","es":"Canal"},
+  "Thread":{"en":"Thread","es":"Hilo"},
+  "Você":{"en":"You","es":"Tú"},
+  "Assistente":{"en":"Assistant","es":"Asistente"}
+});

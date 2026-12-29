@@ -4,6 +4,7 @@ import {previewMessageFile} from './file-preview.mjs';
 import {createRoutines,routineTools} from './routines.mjs';
 import {chooseRoute,retryDecision,createFailureMemory,outcomeTool,MAX_ATTEMPTS} from './routing.mjs';
 import {contextWindow,searchHistory,createMessageThreads,historyTool} from './context.mjs';
+import {buildConversationExport} from './conversation-export.mjs';
 import {createFeedback,feedbackTool} from './feedback.mjs';
 import {createLiveVoice} from './live-voice.mjs';
 import {createVoice} from './voice.mjs';
@@ -314,6 +315,7 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/push/subscribe')return send(200,push.subscribe(b));
    if(url.pathname==='/api/push/unsubscribe'){push.remove(b.endpoint);return send(200,{ok:true});}
    if(url.pathname==='/api/push/read'){push.read(b.conversationId,b.through);return send(200,{ok:true});}
+   if(url.pathname==='/api/export')return send(200,buildConversationExport({state,agents:catalog.agents,conversationIds:b.conversationIds,fromMessageId:b.fromMessageId,toMessageId:b.toMessageId,format:b.format,includeAttachments:b.includeAttachments,includeToolOutputs:b.includeToolOutputs,redactSecrets:b.redactSecrets}));
    if(url.pathname==='/api/threads')return send(201,messageThreads.create(b.messageId));
    if(url.pathname==='/api/send'){const branch=b.threadId?messageThreads.get(b.threadId):null;if(b.threadId&&!branch)throw Error('Thread desconhecida.');if(branch){if(branch.baseConversationId.startsWith('channel:'))b.channelId=branch.baseConversationId.slice(8);else b.agentId=branch.baseConversationId;}const channel=b.channelId?state.channels.find(c=>c.id===b.channelId):null;if(b.channelId&&!channel)throw Error('Canal não encontrado.');
     const pool=channel?catalog.agents.filter(a=>channel.members.includes(a.id)):catalog.agents;const defaults=channel?channel.members:[b.agentId];const targets=resolveTargets(b.text||'',pool,defaults);
