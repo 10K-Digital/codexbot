@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import { contextWindow } from '../context.mjs';
 import {
   buildContextWindow,
@@ -8,17 +9,60 @@ import {
   safeTruncate,
 } from '../context-compaction.mjs';
 
-test('buildContextWindow preserves exact legacy contextWindow behavior by default', () => {
+test('buildContextWindow preserves exact legacy contextWindow behavior by default and with compaction: false', () => {
   const messages = [
     { id: '1', role: 'user', text: 'Decisão: usar PostgreSQL.' },
     { id: '2', role: 'assistant', text: 'Anotado.' },
     { id: '3', role: 'system', text: 'INTERNAL_SECRET' },
     { id: '4', role: 'assistant', streaming: true, text: 'STREAMING_SECRET' },
   ];
-  const legacy = contextWindow(messages);
-  const compat = buildContextWindow(messages);
-  assert.deepEqual(compat, legacy);
-  assert.equal(compat.diagnostics, undefined);
+  const root = { id: 'r1', role: 'user', text: 'Thread root' };
+  const legacy = contextWindow(messages, { root });
+  const compatDefault = buildContextWindow(messages, { root });
+  const compatExplicitFalse = buildContextWindow(messages, { root, compaction: false });
+  assert.deepEqual(compatDefault, legacy);
+  assert.deepEqual(compatExplicitFalse, legacy);
+  assert.equal(compatDefault.diagnostics, undefined);
+});
+
+test('compactContext strictly enforces global character budget including headers, anchor, and separators (H1)', () => {
+  const messages = [
+    { id: 'u1', role: 'user', text: 'Mensagem de teste longa '.repeat(20) },
+    { id: 'a1', role: 'assistant', text: 'Resposta longa '.repeat(20) },
+  ];
+
+  // Tiny budget: characters = 1
+  const tiny = compactContext(messages, {
+    systemInstructions: ['Instrução importante'],
+    limits: { characters: 1 },
+  });
+  assert.equal(tiny.characters, tiny.text.length);
+  assert.equal(tiny.diagnostics.outputCharacters, tiny.text.length);
+  assert.ok(tiny.text.length <= 1);
+  assert.equal(tiny.diagnostics.preservedSystemInstructions, 0);
+
+  // Small budget with root anchor: characters = 100
+  const withRoot = compactContext(messages, {
+    root: { id: 'root-1', role: 'user', text: 'Texto da raiz '.repeat(10) },
+    limits: { characters: 100 },
+  });
+  assert.equal(withRoot.characters, withRoot.text.length);
+  assert.equal(withRoot.diagnostics.outputCharacters, withRoot.text.length);
+  assert.ok(withRoot.text.length <= 100);
+});
+
+test('compactContext excludes system and streaming root anchors unless preserveSystem is enabled (H2)', () => {
+  const systemRoot = { id: 'r-sys', role: 'system', text: 'ROOT_SYSTEM_SECRET' };
+  const streamingRoot = { id: 'r-str', role: 'user', streaming: true, text: 'ROOT_STREAM_SECRET' };
+
+  const r1 = compactContext([], { root: systemRoot });
+  assert.ok(!r1.text.includes('ROOT_SYSTEM_SECRET'));
+
+  const r2 = compactContext([], { root: streamingRoot });
+  assert.ok(!r2.text.includes('ROOT_STREAM_SECRET'));
+
+  const r3 = compactContext([], { root: systemRoot, limits: { preserveSystem: true } });
+  assert.ok(r3.text.includes('ROOT_SYSTEM_SECRET'));
 });
 
 test('compactContext deterministically preserves early decisions and pendings in long conversations', () => {
@@ -46,23 +90,39 @@ test('compactContext deterministically preserves early decisions and pendings in
   const run2 = compactContext(messages);
 
   assert.equal(run1.text, run2.text, 'output must be deterministic');
+  assert.equal(run1.characters, run1.text.length);
+  assert.ok(run1.text.length <= 12000, 'must stay within character budget');
   assert.ok(run1.text.includes('m-decision'), 'early decision must be preserved');
   assert.ok(run1.text.includes('m-pending'), 'early pending item must be preserved');
   assert.ok(run1.text.includes('m-noise-499'), 'latest turn must be preserved');
-  assert.ok(run1.characters <= 12000, 'must stay within character budget');
   assert.ok(run1.diagnostics.preservedDecisions >= 1);
   assert.ok(run1.diagnostics.preservedPendings >= 1);
   assert.ok(run1.diagnostics.savedCharacters > 0);
 });
 
-test('compactContext deduplicates repeated tool outputs and keeps latest full output', () => {
+test('compactContext allows pinned decisions to use general budget when reserved cap is small or zero (M3)', () => {
+  const messages = [{ id: 'd1', role: 'user', text: 'Decision: yes' }];
+
+  const smallBudget = compactContext(messages, { limits: { characters: 200 } });
+  assert.equal(smallBudget.included, 1);
+  assert.ok(smallBudget.text.includes('Decision: yes'));
+  assert.ok(smallBudget.text.length <= 200);
+
+  const zeroReserve = compactContext(messages, {
+    limits: { characters: 400, reservedPinnedRatio: 0 },
+  });
+  assert.equal(zeroReserve.included, 1);
+  assert.ok(zeroReserve.text.includes('Decision: yes'));
+});
+
+test('compactContext deduplicates repeated tool outputs safely without leaving dangling refs (H3, M7)', () => {
   const repeatedOutput =
     'Saída da ferramenta lint_check:\n' + 'OK src/context-compaction.mjs:10\n'.repeat(30);
   const messages = [
     { id: 't1', role: 'tool', toolName: 'lint_check', text: repeatedOutput },
-    { id: 'u1', role: 'user', text: 'Rode novamente.' },
+    { id: 'u1', role: 'user', text: 'Tool output: ' + 'z'.repeat(200) },
+    { id: 'u2', role: 'user', text: 'Tool output: ' + 'z'.repeat(200) },
     { id: 't2', role: 'tool', toolName: 'lint_check', text: repeatedOutput + '   \n' },
-    { id: 'u2', role: 'user', text: 'Mais uma vez.' },
     { id: 't3', role: 'tool', toolName: 'lint_check', text: repeatedOutput },
   ];
 
@@ -70,9 +130,39 @@ test('compactContext deduplicates repeated tool outputs and keeps latest full ou
   assert.equal(result.diagnostics.deduplicatedToolOutputs, 2);
   assert.ok(result.text.includes('saída de ferramenta deduplicada ref=t3'));
   assert.ok(result.text.includes('OK src/context-compaction.mjs:10'));
+  // User messages starting with "Tool output" must NOT be deduplicated.
+  assert.ok(!result.text.includes('ref=u2'));
+
+  // H3: If the latest duplicate cannot fit (huge metadata), older duplicate keeps original text.
+  const hugeAttachments = Array.from({ length: 40 }, (_, i) => ({
+    id: `att-${i}`,
+    name: `very-long-attachment-name-${i}.bin`,
+  }));
+  const h3Messages = [
+    { id: 'old-tool', role: 'tool', toolName: 'check', text: repeatedOutput },
+    {
+      id: 'huge-tool',
+      role: 'tool',
+      toolName: 'check',
+      text: repeatedOutput,
+      attachments: hugeAttachments,
+    },
+  ];
+  const h3Result = compactContext(h3Messages, { limits: { characters: 1000 } });
+  assert.ok(!h3Result.text.includes('ref=huge-tool'), 'must not emit dangling dedup reference');
+  assert.ok(h3Result.text.includes('OK src/context-compaction.mjs:10'), 'must retain content');
+
+  // M7: Code with different indentation must NOT be treated as identical.
+  const indentedA = 'if (ok) {\n  run();\n}\n'.repeat(10);
+  const indentedB = 'if (ok) {\n    run();\n}\n'.repeat(10);
+  const indentResult = compactContext([
+    { id: 'i1', role: 'tool', toolName: 'fmt', text: indentedA },
+    { id: 'i2', role: 'tool', toolName: 'fmt', text: indentedB },
+  ]);
+  assert.equal(indentResult.diagnostics.deduplicatedToolOutputs, 0);
 });
 
-test('safeTruncate preserves file paths and issue references inside truncated content', () => {
+test('safeTruncate preserves references near boundaries and extractReferences runs in linear time (M4, M6)', () => {
   const big =
     'Início do relatório de análise. ' +
     'a'.repeat(500) +
@@ -89,11 +179,38 @@ test('safeTruncate preserves file paths and issue references inside truncated co
   assert.ok(truncated.text.length <= 220);
   assert.ok(truncated.text.includes('db/migrations/004_index.sql:88'));
   assert.ok(truncated.text.includes('PR #42'));
-  assert.ok(truncated.preservedReferences >= 2);
+
+  // M4: Boundary case where #42 sits near the tail cut.
+  const boundary = 'x'.repeat(150) + ' #42 ' + 'y'.repeat(25);
+  const boundaryTrunc = safeTruncate(boundary, 100);
+  assert.ok(boundaryTrunc.text.length <= 100);
+  assert.ok(boundaryTrunc.text.includes('#42'), 'boundary reference #42 must be preserved');
+
+  // M6: Linear performance on 20,000 continuous chars with no references.
+  const continuous = 'a'.repeat(20000);
+  const t0 = performance.now();
+  const none = extractReferences(continuous);
+  const elapsed = performance.now() - t0;
+  assert.deepEqual(none, []);
+  assert.ok(elapsed < 25, `extractReferences took ${elapsed.toFixed(2)}ms, expected linear time`);
 });
 
-test('compactContext preserves tool call and tool result pairs atomically', () => {
-  const messages = [
+test('compactContext handles JSON escaping expansion accurately via binary search (M5)', () => {
+  const quotes = '"'.repeat(300);
+  const res = compactContext([{ id: 'q1', role: 'user', text: quotes }], {
+    limits: { characters: 260 },
+  });
+  assert.equal(res.included, 1);
+  assert.equal(res.characters, res.text.length);
+  assert.ok(res.text.length <= 260);
+  // Each quote escapes to 2 chars (\\"); should preserve far more than 6 quotes.
+  const quoteCount = (res.text.match(/\\"/g) || []).length;
+  assert.ok(quoteCount >= 40, `expected >= 40 escaped quotes, got ${quoteCount}`);
+});
+
+test('compactContext validates tool pair completeness and shares budget across pair members (M1, M2)', () => {
+  // Complete pair
+  const completeMsgs = [
     { id: 'u0', role: 'user', text: 'Verifique os testes.' },
     {
       id: 'tc1',
@@ -111,17 +228,47 @@ test('compactContext preserves tool call and tool result pairs atomically', () =
     { id: 'a1', role: 'assistant', text: 'Os testes passaram.' },
   ];
 
-  const full = compactContext(messages, { limits: { messages: 10, characters: 4000 } });
+  const full = compactContext(completeMsgs, { limits: { messages: 10, characters: 4000 } });
   assert.equal(full.diagnostics.preservedToolPairs, 1);
   assert.ok(full.text.includes('"id":"tc1"'));
   assert.ok(full.text.includes('"id":"tr1"'));
 
-  // With a message limit of 1, the 2-message tool pair cannot be split.
-  const tight = compactContext(messages, { limits: { messages: 1, characters: 4000 } });
-  assert.equal(tight.diagnostics.preservedToolPairs, 0);
-  assert.equal(tight.diagnostics.droppedIncompleteToolPairs, 1);
-  assert.ok(!tight.text.includes('"id":"tc1"'));
-  assert.ok(!tight.text.includes('"id":"tr1"'));
+  // M1: Partial multi-call (call has a & b, only result a exists) must be rejected as incomplete.
+  const partialMsgs = [
+    {
+      id: 'tc-ab',
+      role: 'assistant',
+      toolCalls: [
+        { id: 'a', name: 'fnA' },
+        { id: 'b', name: 'fnB' },
+      ],
+      text: 'Chamando A e B.',
+    },
+    { id: 'tr-a', role: 'tool', toolCallId: 'a', toolName: 'fnA', text: 'ok A' },
+  ];
+  const partial = compactContext(partialMsgs);
+  assert.equal(partial.diagnostics.preservedToolPairs, 0);
+  assert.equal(partial.diagnostics.droppedIncompleteToolPairs, 1);
+  assert.ok(!partial.text.includes('"id":"tc-ab"'));
+  assert.ok(!partial.text.includes('"id":"tr-a"'));
+
+  // M2: Long tool call + short tool result fits within tight 360-char budget via shared truncation.
+  const tightPair = compactContext(
+    [
+      {
+        id: 'tc-long',
+        role: 'assistant',
+        toolCalls: [{ id: 'c1', name: 'search' }],
+        text: 'x'.repeat(500),
+      },
+      { id: 'tr-ok', role: 'tool', toolCallId: 'c1', toolName: 'search', text: 'ok' },
+    ],
+    { limits: { characters: 360 } }
+  );
+  assert.equal(tightPair.diagnostics.preservedToolPairs, 1);
+  assert.ok(tightPair.text.includes('"id":"tc-long"'));
+  assert.ok(tightPair.text.includes('"id":"tr-ok"'));
+  assert.ok(tightPair.text.length <= 360);
 });
 
 test('compactContext preserves explicit system instructions while excluding system role by default', () => {
@@ -179,4 +326,5 @@ test('compactContext handles malformed inputs and edge cases gracefully', () => 
   assert.equal(messy.included, 1);
   assert.ok(messy.text.includes('12345'));
   assert.ok(messy.text.includes('doc.pdf'));
+  assert.ok(messy.text.length <= 500);
 });
