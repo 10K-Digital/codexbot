@@ -222,11 +222,19 @@ function isPrivatePemHeader(headerLine) {
   );
 }
 
-function isPemBodyLine(trimmedLine) {
-  if (trimmedLine.length === 0) return true;
-  if (/^(Proc-Type|DEK-Info|Version|Comment|Hash|Charset):/i.test(trimmedLine)) return true;
-  // Base64 or OpenPGP armored checksum line (=xxxx), including short 1-3 char final lines
-  return /^=?[A-Za-z0-9+/=]{1,}$/.test(trimmedLine);
+function isPemBodyLine(trimmedLine, linePrefix = '') {
+  let candidate = trimmedLine;
+  if (linePrefix) {
+    if (candidate.startsWith(linePrefix)) {
+      candidate = candidate.slice(linePrefix.length).trim();
+    } else if (candidate.length > 0 && !/^(?:[A-Za-z0-9+/=]{12,}\s*)+$/.test(candidate)) {
+      return false;
+    }
+  }
+  if (candidate.length === 0) return true;
+  if (/^(Proc-Type|DEK-Info|Version|Comment|Hash|Charset):/i.test(candidate)) return true;
+  // Base64 (single or space-separated chunks) or OpenPGP armored checksum line (=xxxx)
+  return /^(?:[A-Za-z0-9+/=]{4,}\s+)*=?[A-Za-z0-9+/=]{1,}$/.test(candidate);
 }
 
 /**
@@ -300,6 +308,8 @@ function redactPemBlocks(input, placeholderFn, stats, maxPemBytes = DEFAULT_STRE
     }
 
     // Fallback for unterminated/truncated PEM blocks: line-bounded base64 scan
+    const lineStart = input.lastIndexOf('\n', beginIdx - 1) + 1;
+    const pemLinePrefix = input.slice(lineStart, beginIdx).trim();
     let scan = bodyStart;
     const usesEscapedNl =
       input.startsWith('\\n', scan) || input.startsWith('\\r\\n', scan);
@@ -337,7 +347,7 @@ function redactPemBlocks(input, placeholderFn, stats, maxPemBytes = DEFAULT_STRE
         continue;
       }
 
-      if (isPemBodyLine(trimmed)) {
+      if (isPemBodyLine(trimmed, pemLinePrefix)) {
         scan = nextSep === -1 ? input.length : nextSep + sep.length;
         continue;
       }
@@ -960,8 +970,19 @@ export function createStreamRedactor(options = {}) {
   let buffer = '';
   let inPemBlock = false;
   let pemExpectedEnd = '';
+  let pemLinePrefix = '';
+  let pemEscapedNl = false;
   let pemBytesSeen = 0;
   let pemBlankLines = 0;
+
+  function resetPemState() {
+    inPemBlock = false;
+    pemExpectedEnd = '';
+    pemLinePrefix = '';
+    pemEscapedNl = false;
+    pemBytesSeen = 0;
+    pemBlankLines = 0;
+  }
 
   function processPemState() {
     let emitted = '';
@@ -974,21 +995,48 @@ export function createStreamRedactor(options = {}) {
         const endIdx = buffer.indexOf(pemExpectedEnd);
         if (endIdx !== -1) {
           buffer = buffer.slice(endIdx + pemExpectedEnd.length);
-          inPemBlock = false;
-          pemExpectedEnd = '';
-          pemBytesSeen = 0;
-          pemBlankLines = 0;
+          resetPemState();
           searchFrom = 0;
           continue;
+        }
+
+        // Handle JSON-escaped truncated PEM blocks in stream mode (e.g. `\\n<b64>\\n<b64>"`)
+        if (pemEscapedNl) {
+          const escSepIdx = buffer.indexOf('\\n');
+          const quoteIdx = buffer.indexOf('"');
+          if (escSepIdx !== -1 && (quoteIdx === -1 || escSepIdx < quoteIdx)) {
+            let seg = buffer.slice(0, escSepIdx);
+            if (seg.endsWith('\\r')) seg = seg.slice(0, -2);
+            if (isPemBodyLine(seg.trim()) && pemBytesSeen <= maxPemBytes) {
+              pemBytesSeen += escSepIdx + 2;
+              buffer = buffer.slice(escSepIdx + 2);
+              continue;
+            }
+            resetPemState();
+            searchFrom = 0;
+            continue;
+          }
+          if (quoteIdx !== -1) {
+            const beforeQuote = buffer.slice(0, quoteIdx).trim();
+            if (beforeQuote.length > 0 && isPemBodyLine(beforeQuote)) {
+              buffer = buffer.slice(quoteIdx);
+            }
+            resetPemState();
+            searchFrom = 0;
+            continue;
+          }
+          if (buffer.length > maxPemBytes) {
+            resetPemState();
+            searchFrom = 0;
+            break;
+          }
+          break;
         }
 
         const nlIdx = buffer.indexOf('\n');
         if (nlIdx === -1) {
           if (buffer.length > maxPemBytes) {
-            inPemBlock = false;
-            pemExpectedEnd = '';
-            pemBytesSeen = 0;
-            pemBlankLines = 0;
+            resetPemState();
             searchFrom = 0;
             break;
           }
@@ -1003,26 +1051,20 @@ export function createStreamRedactor(options = {}) {
           pemBytesSeen += nlIdx + 1;
           buffer = buffer.slice(nlIdx + 1);
           if (pemBlankLines > 1 || pemBytesSeen > maxPemBytes) {
-            inPemBlock = false;
-            pemExpectedEnd = '';
-            pemBytesSeen = 0;
-            pemBlankLines = 0;
+            resetPemState();
             searchFrom = 0;
           }
           continue;
         }
 
-        if (isPemBodyLine(trimmed) && pemBytesSeen <= maxPemBytes) {
+        if (isPemBodyLine(trimmed, pemLinePrefix) && pemBytesSeen <= maxPemBytes) {
           pemBytesSeen += nlIdx + 1;
           buffer = buffer.slice(nlIdx + 1);
           continue;
         }
 
         // Non-PEM line encountered with no END marker in buffer: exit PEM mode without consuming this line
-        inPemBlock = false;
-        pemExpectedEnd = '';
-        pemBytesSeen = 0;
-        pemBlankLines = 0;
+        resetPemState();
         searchFrom = 0;
         continue;
       }
@@ -1059,6 +1101,8 @@ export function createStreamRedactor(options = {}) {
 
       // Redact everything before the PEM block and emit the placeholder immediately
       const before = buffer.slice(0, beginIdx);
+      const lineStartInBefore = before.lastIndexOf('\n') + 1;
+      pemLinePrefix = before.slice(lineStartInBefore).trim();
       if (before.length > 0) {
         emitted += redactText(before, streamTextOpts);
       }
@@ -1067,8 +1111,14 @@ export function createStreamRedactor(options = {}) {
       const keyLabel = headerLine.slice(PEM_BEGIN_PREFIX.length, -5);
       pemExpectedEnd = `${PEM_END_PREFIX}${keyLabel}-----`;
       buffer = buffer.slice(headerEndIdx + 5);
-      if (buffer.startsWith('\r\n')) buffer = buffer.slice(2);
-      else if (buffer.startsWith('\n')) buffer = buffer.slice(1);
+      pemEscapedNl = buffer.startsWith('\\n') || buffer.startsWith('\\r\\n');
+      if (pemEscapedNl) {
+        buffer = buffer.slice(buffer.startsWith('\\r\\n') ? 4 : 2);
+      } else if (buffer.startsWith('\r\n')) {
+        buffer = buffer.slice(2);
+      } else if (buffer.startsWith('\n')) {
+        buffer = buffer.slice(1);
+      }
       inPemBlock = true;
       pemBytesSeen = 0;
       pemBlankLines = 0;

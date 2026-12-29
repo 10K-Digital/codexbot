@@ -597,3 +597,47 @@ test('redactValue handles revoked function Proxy, object Error.code, and numeric
   const usage = redactValue({ tokens: 500 });
   assert.equal(usage.tokens, 500);
 });
+
+test('handles line-by-line prefixed/space-separated stream PEMs and truncated prefixed/JSON-escaped PEMs (R3 H1, M1)', () => {
+  const beginPriv = '-----BEGIN ' + 'PRIVATE KEY-----';
+  const endPriv = '-----END ' + 'PRIVATE KEY-----';
+
+  // R3 H1 Repro 1: line-by-line `[stderr] `-prefixed PEM in stream
+  const s1 = createStreamRedactor();
+  const out1 =
+    s1.push(`[stderr] ${beginPriv}\n`) +
+    s1.push('[stderr] MIIEFakeLineOne0123456789\n') +
+    s1.push('[stderr] MIIEFakeLineTwo0123456789\n') +
+    s1.push(`[stderr] ${endPriv}\n`) +
+    s1.push('[stderr] done\n') +
+    s1.flush();
+  assert.ok(!out1.includes('MIIEFakeLineOne'));
+  assert.ok(!out1.includes('MIIEFakeLineTwo'));
+  assert.ok(out1.includes('[REDACTED:private-key]'));
+  assert.ok(out1.includes('[stderr] done'));
+
+  // R3 H1 Repro 2: space-separated body on BEGIN line followed by END on next chunk
+  const s2 = createStreamRedactor();
+  const out2 =
+    s2.push(`x ${beginPriv} MIIEFakeSpaceOne MIIEFakeSpaceTwo\n`) +
+    s2.push(`${endPriv} y\n`) +
+    s2.flush();
+  assert.ok(!out2.includes('MIIEFakeSpaceOne'));
+  assert.ok(!out2.includes('MIIEFakeSpaceTwo'));
+  assert.ok(out2.includes('[REDACTED:private-key]'));
+  assert.ok(out2.includes('y'));
+
+  // R3 M1 non-stream: truncated `[stderr] `-prefixed PEM
+  const truncPrefixed = `[stderr] ${beginPriv}\n[stderr] MIIEFakeTrunc1\n[stderr] MIIEFakeTrunc2\nnext`;
+  const outTrunc = redactText(truncPrefixed);
+  assert.ok(!outTrunc.includes('MIIEFakeTrunc1'));
+  assert.ok(!outTrunc.includes('MIIEFakeTrunc2'));
+  assert.ok(outTrunc.includes('next'));
+
+  // R3 M1 stream: truncated JSON-escaped PEM
+  const s3 = createStreamRedactor();
+  const out3 = s3.push(`{"k":"${beginPriv}\\nMIIEFakeJsonTrunc1\\nMIIEFakeJsonTrunc2"}\n`) + s3.flush();
+  assert.ok(!out3.includes('MIIEFakeJsonTrunc1'));
+  assert.ok(!out3.includes('MIIEFakeJsonTrunc2'));
+  assert.ok(out3.includes('[REDACTED:private-key]'));
+});
