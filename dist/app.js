@@ -15,7 +15,7 @@ import {chatJobPresentation,renderChatJobState,attention,paintAvatar,createAgent
 import {t,locale,currentLanguage,storedPreference,detectLanguage,browserLanguages,translateStatic} from './i18n.mjs';
 import {setupPWA} from './pwa.js';
 import {connectionState} from './connection.mjs';
-import {normalizeSearchText,filterNavigationItems,searchMessages,sliceVisibleMessages,createDraftStore,createHistoryRequestGuard,createHistoryPaginationState,DEFAULT_HISTORY_PAGE_SIZE} from './chat-history.mjs';
+import {normalizeSearchText,filterNavigationItems,searchMessages,mergeConversationMessages,sliceVisibleMessages,createDraftStore,createHistoryRequestGuard,createHistoryPaginationState,DEFAULT_HISTORY_PAGE_SIZE} from './chat-history.mjs';
 const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
 const passwordConnection=globalThis.CODEXBOT_CONFIG?.passwordConnection===true;
 const publicConnection=globalThis.CODEXBOT_CONFIG?.publicConnection===true;
@@ -27,9 +27,10 @@ const bridgeCredentials=new URL(API).origin===location.origin?'same-origin':'omi
 const initial=['General Manager'];
 const slug=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 let state={agents:initial.map(name=>({id:slug(name),name,description:t('Conecte este Mac para carregar as instruções e o histórico.'),skills:[]})),messages:[],jobs:[],skills:[],routines:[],exchanges:[],approvals:[]},selected=localStorage.getItem('equipe-selected')||'general-manager',tab='chat',connected=false,device=localStorage.getItem('equipe-device')||'',lastRender='',loading=false,connectionIssue='';
-let requestedConversation=null,restoreSelection=selected;const tabMemory=createTabMemory(localStorage);const olderMessages={};
+let requestedConversation=null,restoreSelection=selected;const tabMemory=createTabMemory(localStorage);const olderMessages={};const searchHitMessages={};
 function branch(){return (state.messageThreads||[]).find(t=>t.id===selected);}
-function conversationMessages(){return [...new Map([...(olderMessages[selected]||[]),...state.messages.filter(matches)].map(m=>[m.id,m])).values()];}
+function contiguousMessages(id=selected){return mergeConversationMessages(olderMessages[id]||[],state.messages.filter(m=>(m.conversationId||m.agentId)===id));}
+function conversationMessages(){return mergeConversationMessages(olderMessages[selected]||[],searchHitMessages[selected]||[],state.messages.filter(matches));}
 async function openThread(m){const thread=await api('threads',{messageId:m.id});await refresh();selectAgent(thread.id);setTab('chat');$('#prompt').focus();}
 
 let network={phase:'connecting',failures:0,since:null},refreshPromise=null,sending=false,navKey='',panelKey='',menuOpen=false;
@@ -37,7 +38,7 @@ const draftStore=createDraftStore(localStorage);
 const historyGuard=createHistoryRequestGuard();
 const searchGuard=createHistoryRequestGuard();
 const historyPagination=createHistoryPaginationState();
-let chatSearchQuery='',chatSearchIndex=-1,chatSearchMatches=[],lastDraftConversation=selected;
+let chatSearchQuery='',chatSearchIndex=-1,chatSearchMatches=[],lastDraftConversation=selected,searchDebounceTimer=null;
 const seen=JSON.parse(localStorage.getItem('equipe-seen')||'{}');
 const presence=createAgentPresence();let timezoneSynced=false;
 const hash=new URLSearchParams(location.hash.slice(1));if(hash.has('device')){device=hash.get('device');if(/^[a-f0-9]{64}$/.test(device))localStorage.setItem('equipe-device',device);else device='';history.replaceState(null,'',location.pathname+location.search);}
@@ -83,7 +84,7 @@ function agent(){const b=branch();if(b){const a=state.agents.find(a=>a.id===b.ag
 function selectAgent(id){
  restoreSelection=null;
  const previous=selected;
- if(previous!==id){historyGuard.invalidate(previous);searchGuard.invalidate(previous);}
+ if(previous!==id){historyGuard.invalidate(previous);historyPagination.cancelLoad(previous);searchGuard.invalidate(previous);clearTimeout(searchDebounceTimer);}
  const restored=draftStore.switchConversation(previous,id,$('#prompt').value);
  selected=id;lastDraftConversation=id;localStorage.setItem('equipe-selected',id);$('#prompt').value=restored;resizePrompt();renderFiles();
  chatSearchQuery='';chatSearchIndex=-1;chatSearchMatches=[];const searchInput=$('#chat-search');if(searchInput)searchInput.value='';updateChatSearchControls();
@@ -225,6 +226,7 @@ async function loadOlderMessages(){
  const targetId=selected;
  if(!targetId)return;
  const list=conversationMessages().filter(m=>!m.superseded&&matches(m)&&!(m.role==='system'&&m.text.startsWith('Não foi possível executar:')));
+ const contiguous=contiguousMessages(targetId).filter(m=>!m.superseded&&!(m.role==='system'&&m.text.startsWith('Não foi possível executar:')));
  const pageState=historyPagination.get(targetId);
  const visible=sliceVisibleMessages(list,{limit:pageState.visibleLimit,focusedMessageId:chatSearchIndex>=0?chatSearchMatches[chatSearchIndex]:null});
  const box=$('#messages'),oldScroll=box.scrollTop,oldHeight=box.scrollHeight;
@@ -238,18 +240,19 @@ async function loadOlderMessages(){
  const token=historyGuard.begin(targetId);
  lastRender='';chat();
  try{
-  const r=await api('messages?conversationId='+encodeURIComponent(targetId)+'&limit='+DEFAULT_HISTORY_PAGE_SIZE+(list.length?'&before='+encodeURIComponent(list[0].id):''));
-  if(!historyGuard.isCurrent(targetId,token))return;
-  olderMessages[targetId]=[...(r.messages||[]),...(olderMessages[targetId]||[])];
+  const r=await api('messages?conversationId='+encodeURIComponent(targetId)+'&limit='+DEFAULT_HISTORY_PAGE_SIZE+(contiguous.length?'&before='+encodeURIComponent(contiguous[0].id):''));
+  if(!historyGuard.isCurrent(targetId,token)){historyPagination.cancelLoad(targetId);return;}
+  olderMessages[targetId]=mergeConversationMessages(r.messages||[],olderMessages[targetId]||[]);
   historyPagination.finishLoad(targetId,{receivedCount:r.messages?.length||0,hasMore:Boolean(r.hasMore)});
   if(selected===targetId){
    const beforeHeight=box.scrollHeight,beforeTop=box.scrollTop;
-   lastRender='';chat();
+   if(normalizeSearchText(chatSearchQuery))recomputeChatSearch({preserveActive:true,scroll:false});
+   else{lastRender='';chat();}
    box.scrollTop=beforeTop+(box.scrollHeight-beforeHeight);
    if(!r.messages?.length)toast('Não há mensagens anteriores.');
   }
  }catch(e){
-  if(!historyGuard.isCurrent(targetId,token))return;
+  if(!historyGuard.isCurrent(targetId,token)){historyPagination.cancelLoad(targetId);return;}
   historyPagination.failLoad(targetId,e?.message||'');
   if(selected===targetId){lastRender='';chat();toast(e?.message||'Não foi possível carregar mensagens anteriores.');}
  }
@@ -261,9 +264,9 @@ async function runServerHistorySearch(query){
  const token=searchGuard.begin(targetId);
  try{
   const r=await api('messages?conversationId='+encodeURIComponent(targetId)+'&q='+encodeURIComponent(query)+'&limit='+DEFAULT_HISTORY_PAGE_SIZE);
-  if(!searchGuard.isCurrent(targetId,token)||selected!==targetId)return;
+  if(!searchGuard.isCurrent(targetId,token)||selected!==targetId||!normalizeSearchText(chatSearchQuery))return;
   if(r.messages?.length){
-   olderMessages[targetId]=[...r.messages,...(olderMessages[targetId]||[])];
+   searchHitMessages[targetId]=mergeConversationMessages(searchHitMessages[targetId]||[],r.messages);
    recomputeChatSearch({preserveActive:true,scroll:chatSearchIndex<0});
   }
  }catch{}
@@ -320,11 +323,12 @@ function setMenu(open){menuOpen=open&&matchMedia('(max-width:760px)').matches;$(
 $('#open-menu').onclick=()=>setMenu(true);$('#close-menu').onclick=$('#menu-backdrop').onclick=()=>{setMenu(false);$('#open-menu').focus();};
 $('#agent-search').oninput=nav;
 if($('#chat-search')){
- $('#chat-search').oninput=e=>{chatSearchQuery=e.target.value;recomputeChatSearch({preserveActive:false,scroll:true});if(normalizeSearchText(chatSearchQuery))void runServerHistorySearch(chatSearchQuery);};
- $('#chat-search').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();stepChatSearch(e.shiftKey?-1:1);}else if(e.key==='Escape'){e.preventDefault();chatSearchQuery='';chatSearchIndex=-1;chatSearchMatches=[];e.target.value='';updateChatSearchControls();lastRender='';chat();}};
+ const clearChatSearch=()=>{clearTimeout(searchDebounceTimer);searchGuard.invalidate(selected);chatSearchQuery='';chatSearchIndex=-1;chatSearchMatches=[];$('#chat-search').value='';updateChatSearchControls();lastRender='';chat();};
+ $('#chat-search').oninput=e=>{chatSearchQuery=e.target.value;clearTimeout(searchDebounceTimer);recomputeChatSearch({preserveActive:false,scroll:true});if(normalizeSearchText(chatSearchQuery)){const q=chatSearchQuery;searchDebounceTimer=setTimeout(()=>void runServerHistorySearch(q),250);}else{searchGuard.invalidate(selected);}};
+ $('#chat-search').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();stepChatSearch(e.shiftKey?-1:1);}else if(e.key==='Escape'){e.preventDefault();clearChatSearch();}};
  $('#chat-search-prev').onclick=()=>stepChatSearch(-1);
  $('#chat-search-next').onclick=()=>stepChatSearch(1);
- $('#chat-search-clear').onclick=()=>{chatSearchQuery='';chatSearchIndex=-1;chatSearchMatches=[];$('#chat-search').value='';updateChatSearchControls();lastRender='';chat();$('#chat-search').focus();};
+ $('#chat-search-clear').onclick=()=>{clearChatSearch();$('#chat-search').focus();};
 }
 $('#agent-info').onclick=()=>{const box=el('div');box.append(el('p',{},agent().description),button(channel()?t('Editar canal'):t('Editar agente'),()=>channel()?editChannel(channel()):editAgent(state.agents.find(a=>a.id===(branch()?.agentId||selected)))));if(!channel())box.append(button(t('Destravar agente'),()=>recoverConversation('agent',branch()?.agentId||selected)),button(t('Excluir agente'),()=>confirmDelete('agent',state.agents.find(a=>a.id===(branch()?.agentId||selected))),'danger'));openDialog(agent().name,box);};
 document.addEventListener('keydown',e=>{

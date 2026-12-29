@@ -1,6 +1,7 @@
 export const DEFAULT_HISTORY_PAGE_SIZE = 50;
 export const MAX_HISTORY_PAGE_SIZE = 100;
 export const DEFAULT_VISIBLE_MESSAGES = 60;
+export const MAX_SEARCH_QUERY_LENGTH = 200;
 
 export function normalizeSearchText(value) {
  if (typeof value !== 'string') return '';
@@ -13,7 +14,7 @@ export function normalizeSearchText(value) {
 }
 
 export function matchesSearchQuery(text, query) {
- const needle = normalizeSearchText(query);
+ const needle = normalizeSearchText(typeof query === 'string' ? query.slice(0, MAX_SEARCH_QUERY_LENGTH) : '');
  if (!needle) return true;
  const haystack = normalizeSearchText(text);
  if (!haystack) return false;
@@ -69,11 +70,31 @@ export function searchMessages(messages = [], query = '') {
  return { query: typeof query === 'string' ? query : '', normalizedQuery, matches };
 }
 
+export function mergeConversationMessages(...lists) {
+ const byId = new Map();
+ const order = new Map();
+ let index = 0;
+ for (const list of lists) {
+  if (!Array.isArray(list)) continue;
+  for (const message of list) {
+   if (!message?.id) continue;
+   if (!order.has(message.id)) order.set(message.id, index++);
+   byId.set(message.id, message);
+  }
+ }
+ return [...byId.values()].sort((a, b) => {
+  const ta = Date.parse(a.createdAt || '');
+  const tb = Date.parse(b.createdAt || '');
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+  return (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
+ });
+}
+
 export function sliceVisibleMessages(messages = [], { limit = DEFAULT_VISIBLE_MESSAGES, focusedMessageId = null } = {}) {
  const totalCount = messages.length;
  const safeLimit = Math.max(1, Math.floor(Number(limit) || DEFAULT_VISIBLE_MESSAGES));
  if (totalCount <= safeLimit) {
-  return { messages: [...messages], hiddenCount: 0, totalCount };
+  return { messages: [...messages], hiddenCount: 0, hiddenNewerCount: 0, totalCount };
  }
  let start = totalCount - safeLimit;
  let end = totalCount;
@@ -88,6 +109,7 @@ export function sliceVisibleMessages(messages = [], { limit = DEFAULT_VISIBLE_ME
  return {
   messages: messages.slice(start, end),
   hiddenCount: start,
+  hiddenNewerCount: totalCount - end,
   totalCount
  };
 }
@@ -97,21 +119,21 @@ export function paginateMessages(list = [], { before = '', limit = DEFAULT_HISTO
  const pageSize = Number.isFinite(parsedLimit)
   ? Math.min(MAX_HISTORY_PAGE_SIZE, Math.max(1, parsedLimit))
   : DEFAULT_HISTORY_PAGE_SIZE;
- let filtered = Array.isArray(list) ? list : [];
- const normalizedQuery = normalizeSearchText(query);
- if (normalizedQuery) {
-  filtered = filtered.filter(m => matchesSearchQuery(messageSearchableText(m), normalizedQuery));
- }
- const totalMatches = filtered.length;
+ let scoped = Array.isArray(list) ? list : [];
  if (before) {
-  const cursorIndex = filtered.findIndex(m => m?.id === before);
+  const cursorIndex = scoped.findIndex(m => m?.id === before);
   if (cursorIndex < 0) throw Error('Cursor inválido.');
-  filtered = filtered.slice(0, cursorIndex);
+  scoped = scoped.slice(0, cursorIndex);
  }
+ const cappedQuery = typeof query === 'string' ? query.slice(0, MAX_SEARCH_QUERY_LENGTH) : '';
+ const normalizedQuery = normalizeSearchText(cappedQuery);
+ const filtered = normalizedQuery
+  ? scoped.filter(m => matchesSearchQuery(messageSearchableText(m), normalizedQuery))
+  : scoped;
  return {
   messages: filtered.slice(-pageSize),
   hasMore: filtered.length > pageSize,
-  totalMatches
+  totalMatches: filtered.length
  };
 }
 
@@ -224,6 +246,10 @@ export function createHistoryPaginationState(defaultVisibleLimit = DEFAULT_VISIB
    entry.loading = false;
    entry.error = typeof error === 'string' ? error : String(error?.message || '');
    return { ...entry };
+  },
+  cancelLoad(id) {
+   if (!id || !stateByConversation.has(id)) return;
+   stateByConversation.get(id).loading = false;
   },
   expandVisible(id, step = DEFAULT_HISTORY_PAGE_SIZE) {
    const entry = ensure(id);

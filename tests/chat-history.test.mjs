@@ -7,6 +7,7 @@ import {
  matchesSearchQuery,
  filterNavigationItems,
  searchMessages,
+ mergeConversationMessages,
  sliceVisibleMessages,
  paginateMessages,
  createDraftStore,
@@ -151,6 +152,23 @@ test('createHistoryPaginationState guards concurrent loads and tracks visibility
  const failed = pagination.failLoad('agent-a', new Error('timeout'));
  assert.equal(failed.loading, false);
  assert.equal(failed.error, 'timeout');
+
+ pagination.startLoad('agent-a');
+ pagination.cancelLoad('agent-a');
+ assert.equal(pagination.get('agent-a').loading, false);
+});
+
+test('mergeConversationMessages deduplicates and preserves chronological order', () => {
+ const merged = mergeConversationMessages(
+  [{ id: 'm3', createdAt: '2026-12-29T10:03:00Z', text: 'terceira' }],
+  [{ id: 'm1', createdAt: '2026-12-29T10:01:00Z', text: 'primeira' }],
+  [
+   { id: 'm2', createdAt: '2026-12-29T10:02:00Z', text: 'segunda' },
+   { id: 'm3', createdAt: '2026-12-29T10:03:00Z', text: 'terceira atualizada' }
+  ]
+ );
+ assert.deepEqual(merged.map(m => m.id), ['m1', 'm2', 'm3']);
+ assert.equal(merged[2].text, 'terceira atualizada');
 });
 
 test('paginateMessages supports cursor pagination, limit clamping, and accent-normalized search', () => {
@@ -202,4 +220,11 @@ test('frontend and server integration wires chat history search, pagination, and
 
  assert.match(server, /from '\.\/dist\/chat-history\.mjs'/);
  assert.match(server, /paginateMessages\(list/);
+
+ // Regression test (C1): every relative ./file.mjs import in dist/app.js must be served by server.mjs
+ const appImports = [...app.matchAll(/from\s+['"]\.\/([^'"]+\.(?:mjs|js))['"]/g)].map(m => m[1]);
+ assert.ok(appImports.includes('chat-history.mjs'));
+ for (const mod of appImports) {
+  assert.ok(server.includes(`'/${mod}':'${mod}'`), `server.mjs static allowlist missing /${mod}`);
+ }
 });
