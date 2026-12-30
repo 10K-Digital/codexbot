@@ -1,10 +1,11 @@
 import {randomUUID} from 'node:crypto';
+export const MAX_TRANSCRIPT=20000;
 export function createLiveVoice({rpc,begin,finish,transcript,now=Date.now,maxMinutes=20,idleMs=45000}){
  let active=null;
  function get(id){if(!active||active.id!==id)throw Error('Sessão de voz encerrada.');return active;}
  async function stop(id,reason='requested'){
-  const s=get(id);if(s.closing)return s.stopping;s.closing=true;s.phase='closed';s.reason=reason;s.reject?.(Error(s.error||'Sessão de voz encerrada.'));s.reject=null;
-  s.stopping=(async()=>{try{if(s.job?.threadId)await rpc('thread/realtime/stop',{threadId:s.job.threadId});}catch{}finally{await finish(s.job,reason);if(active===s)active=null;}})();return s.stopping;
+  const s=get(id);if(s.closing)return s.stopping;s.closing=true;s.phase='closed';s.reason=reason;const reject=s.reject;s.resolve=null;s.reject=null;reject?.(Error(s.error||'Sessão de voz encerrada.'));
+  s.stopping=(async()=>{try{if(s.job?.threadId)await rpc('thread/realtime/stop',{threadId:s.job.threadId});}catch{}finally{try{await finish(s.job,reason);}finally{if(active===s)active=null;}}})();return s.stopping;
  }
  async function start({agentId,sdp}){
   if(active)throw Error('Já existe uma conversa por voz em andamento.');
@@ -17,10 +18,11 @@ export function createLiveVoice({rpc,begin,finish,transcript,now=Date.now,maxMin
   }catch(e){const message=e?.message||'A conexão de voz foi interrompida.';s.error=message;if(s.job)s.job.error=message;if(active===s)await stop(s.id,'error');else if(s.job)await finish(s.job,'error');throw e;}finally{clearTimeout(timer);}
  }
  function event(x){if(!x||typeof x.method!=='string')return false;const s=active,p=x.params||{};if(!s||!s.job||p.threadId!==s.job.threadId||!x.method.startsWith('thread/realtime/'))return false;
-  if(x.method==='thread/realtime/sdp'&&typeof p.sdp==='string'&&p.sdp)s.resolve?.(p.sdp);
-  if(x.method==='thread/realtime/error'){s.error='A conexão de voz foi interrompida. Use a transcrição local ou tente novamente.';s.reject?.(Error(s.error));if(!s.reject)void stop(s.id,'error');}
-  if(x.method==='thread/realtime/closed'&&!s.closing){s.reject?.(Error('Sessão de voz encerrada.'));if(!s.reject)void stop(s.id,'closed');}
-  if(x.method==='thread/realtime/transcript/done'&&typeof p.text==='string'&&p.text.trim()&&['user','assistant'].includes(p.role))transcript(s.job,p.role,p.text);
+  if(s.closing)return true;
+  if(x.method==='thread/realtime/sdp'&&typeof p.sdp==='string'&&p.sdp){const resolve=s.resolve;s.resolve=null;s.reject=null;resolve?.(p.sdp);}
+  if(x.method==='thread/realtime/error'){s.error='A conexão de voz foi interrompida. Use a transcrição local ou tente novamente.';const reject=s.reject;s.resolve=null;s.reject=null;if(reject)reject(Error(s.error));else void stop(s.id,'error');}
+  if(x.method==='thread/realtime/closed'){const reject=s.reject;s.resolve=null;s.reject=null;if(reject)reject(Error('Sessão de voz encerrada.'));else void stop(s.id,'closed');}
+  if(x.method==='thread/realtime/transcript/done'&&typeof p.text==='string'&&p.text.trim()&&['user','assistant'].includes(p.role))transcript(s.job,p.role,p.text.slice(0,MAX_TRANSCRIPT));
   return true;
  }
  const heartbeat=id=>{const s=get(id);s.lastSeen=now();return {phase:s.phase,error:s.error||null,seconds:Math.floor((now()-s.started)/1000)};};
