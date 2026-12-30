@@ -169,3 +169,15 @@ test('redaction is linear on 200k chars and covers AWS/PASS/Amex/URL-@/escaped J
  const single=redactSensitiveText('OPENAI_API_KEY=sk-1234567890abcdefghijklmnop');
  assert.doesNotMatch(single.text,/\]\]/);
 });
+
+test('redaction covers long JWTs, long Bearer tokens, and long quoted secrets without tail leakage',()=>{
+ const longJwt='eyJ'+'a'.repeat(40)+'.eyJ'+'b'.repeat(400)+'.'+'c'.repeat(350);
+ const longBearer='Bearer '+'x'.repeat(700);
+ const longQuoted='client_secret="'+'z'.repeat(400)+'"';
+ const r1=redactSensitiveText(longJwt);
+ assert.equal(r1.text,'[JWT_REDACTED]');
+ const r2=redactSensitiveText(longBearer);
+ assert.equal(r2.text,'Bearer [TOKEN_REDACTED]');
+ const r3=redactSensitiveText(longQuoted);
+ assert.equal(r3.text,'client_secret="[SECRET_REDACTED]"');
+});
