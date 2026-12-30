@@ -1,4 +1,5 @@
 import {detectedTimezone,legacyTimezone} from './dist/timezone.mjs';
+import {writeJsonAtomic} from './lib.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
@@ -13,7 +14,7 @@ export function createFeedback({root,state,catalog,manage,enqueue,persist=()=>{}
  const file=path.join(root,'.runtime/feedback.json');
  const data=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{version:1,timezone:state.timezone||detectedTimezone(),settings:{autoApply:false,enabled:true},nextReviewAt:nextFeedbackReview(now(),state.timezone||detectedTimezone()),feedback:[],suggestions:[],reviews:[],batch:null};
  data.timezone??=legacyTimezone;
- const save=()=>{fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});fs.writeFileSync(file+'.tmp',JSON.stringify(data,null,2),{mode:0o600});fs.renameSync(file+'.tmp',file);};
+ const save=()=>writeJsonAtomic(file,data);
  function install(){
   const gm=catalog.agents.find(a=>a.id==='general-manager');if(!gm)return;
   const id='codexbot-feedback-review',source=fs.readFileSync(path.join(root,'builtin-skills/feedback-review/SKILL.md'),'utf8');
