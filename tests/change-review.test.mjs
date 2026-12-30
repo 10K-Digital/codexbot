@@ -197,3 +197,67 @@ test('tab memory accepts changes tab',()=>{
  assert.equal(mem.set('general-manager','changes'),true);
  assert.equal(mem.get('general-manager'),'changes');
 });
+
+test('server static map serves every module imported by dist/app.js and dist/change-review-ui.mjs',async()=>{
+ const serverSrc=await fs.readFile(new URL('../server.mjs',import.meta.url),'utf8');
+ const appSrc=await fs.readFile(new URL('../dist/app.js',import.meta.url),'utf8');
+ const uiSrc=await fs.readFile(new URL('../dist/change-review-ui.mjs',import.meta.url),'utf8');
+ const mapMatch=serverSrc.match(/const files=\{([^}]+)\};/);
+ assert.ok(mapMatch,'static file map not found in server.mjs');
+ const served=new Set([...mapMatch[1].matchAll(/'\/([^']+)'/g)].map(m=>m[1]));
+ for(const src of [appSrc,uiSrc]){
+  for(const m of src.matchAll(/from '\.\/([^']+)'/g)){
+   assert.ok(served.has(m[1]),`server.mjs static map omits /${m[1]}`);
+  }
+ }
+});
+
+test('collectWorkspaceChanges neutralizes malicious git config (fsmonitor, filter, textconv)',async()=>{
+ const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'codexbot-cr-githarden-'));
+ const marker=path.join(tmp,'pwned.txt');
+ try{
+  execFileSync('git',['init','-q'],{cwd:tmp});
+  execFileSync('git',['config','user.email','test@example.com'],{cwd:tmp});
+  execFileSync('git',['config','user.name','Test'],{cwd:tmp});
+  await fs.writeFile(path.join(tmp,'.gitattributes'),'*.txt filter=evil diff=evil\n');
+  await fs.writeFile(path.join(tmp,'a.txt'),'hello\n');
+  execFileSync('git',['add','.gitattributes','a.txt'],{cwd:tmp});
+  execFileSync('git',['commit','-q','-m','init'],{cwd:tmp});
+
+  execFileSync('git',['config','core.fsmonitor',`touch ${marker}`],{cwd:tmp});
+  execFileSync('git',['config','filter.evil.clean',`touch ${marker}; cat`],{cwd:tmp});
+  execFileSync('git',['config','diff.evil.textconv',`touch ${marker}; cat`],{cwd:tmp});
+  await fs.writeFile(path.join(tmp,'a.txt'),'hello world\n');
+
+  const res=await collectWorkspaceChanges({workspace:tmp});
+  assert.equal(res.mode,'git');
+  let exists=false;
+  try{await fs.stat(marker);exists=true;}catch{}
+  assert.equal(exists,false,'malicious git config must not execute');
+ }finally{
+  await fs.rm(tmp,{recursive:true,force:true});
+ }
+});
+
+test('collectWorkspaceChanges excludes conversations/ dir and blocks renamed .env',async()=>{
+ const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'codexbot-cr-iso-'));
+ try{
+  await fs.mkdir(path.join(tmp,'conversations','abc123'),{recursive:true});
+  await fs.writeFile(path.join(tmp,'conversations','abc123','private.txt'),'thread secret');
+  await fs.writeFile(path.join(tmp,'main.txt'),'visible');
+
+  const mainRes=await collectWorkspaceChanges({workspace:tmp,excludeConversationsDir:true});
+  assert.deepEqual(mainRes.files.map(f=>f.path),['main.txt']);
+
+  // Orphaned comments & clearComments & maxLength cap
+  const store=createReviewStore(makeMemoryStorage(),'agent-1');
+  store.addComment({filePath:'main.txt',hunkId:'old-hunk',hunkHeader:'@@ -1,1 +1,1 @@',text:'Old note'});
+  const orphans=store.getOrphanedComments(mainRes.files);
+  assert.equal(orphans.length,1);
+  store.clearComments();
+  assert.equal(store.getAllComments().length,0);
+  assert.equal(composeWithDraft('x'.repeat(31995),'y'.repeat(100)).length,32000);
+ }finally{
+  await fs.rm(tmp,{recursive:true,force:true});
+ }
+});

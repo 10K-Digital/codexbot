@@ -46,6 +46,7 @@ export function createChangeReviewController({
  let activeFilter='all';
  let openCommentKey=null;
  let editingCommentId=null;
+ let draftCommentText='';
  let store=null;
 
  function getStore(conversationId){
@@ -72,11 +73,12 @@ export function createChangeReviewController({
    activeFilter='all';
    openCommentKey=null;
    editingCommentId=null;
+   draftCommentText='';
    payload=null;
    errorMessage='';
+   updateBadge();
   }
-  if(!force&&!changed&&payload&&!errorMessage){
-   render();
+  if(!force&&!changed&&(payload||loading||errorMessage)){
    return;
   }
   const version=++requestVersion;
@@ -139,7 +141,9 @@ export function createChangeReviewController({
   toast(t('Comentários inseridos no compositor. Revise e decida se deseja enviar.'));
  }
 
- function render(){
+ function render(focusTarget=null){
+  const activeEl=document.activeElement;
+  const restoreKey=focusTarget||(activeEl&&container.contains(activeEl)?activeEl.dataset?.crFocus||null:null);
   container.replaceChildren();
   const reviewStore=getStore(currentConversation);
 
@@ -223,10 +227,41 @@ export function createChangeReviewController({
    sendToComposer,
    'primary cr-compose-btn'
   );
+  composeBtn.dataset.crFocus='compose';
   composeBtn.disabled=progress.commentCount===0;
-  navControls.append(prevBtn,nextBtn,composeBtn);
+  navControls.append(prevBtn,nextBtn);
+  if(progress.commentCount>0){
+   const clearBtn=button(t('Limpar comentários'),()=>{
+    reviewStore.clearComments();
+    draftCommentText='';
+    openCommentKey=null;
+    editingCommentId=null;
+    render('compose');
+   },'cr-btn');
+   clearBtn.dataset.crFocus='clear-comments';
+   navControls.append(clearBtn);
+  }
+  navControls.append(composeBtn);
   toolbar.append(stats,navControls);
   container.append(toolbar);
+
+  const orphaned=reviewStore.getOrphanedComments(allFiles);
+  if(orphaned.length){
+   const orphanBox=el('div',{class:'cr-comments cr-orphaned'});
+   orphanBox.append(el('p',{class:'cr-notice'},t('Comentários de versões anteriores ({count}) — os trechos originais mudaram:',{count:orphaned.length})));
+   for(const c of orphaned){
+    const item=el('div',{class:'cr-comment-item'});
+    item.append(el('code',{class:'cr-hunk-header'},`${c.filePath} ${c.hunkHeader||''}`.trim()));
+    item.append(el('p',{class:'cr-comment-text'},c.text));
+    const itemActions=el('div',{class:'cr-comment-actions'});
+    itemActions.append(
+     button(t('Remover'),()=>{reviewStore.deleteComment(c.id);render();},'text-link')
+    );
+    item.append(itemActions);
+    orphanBox.append(item);
+   }
+   container.append(orphanBox);
+  }
 
   const filterBar=el('div',{class:'cr-filters',role:'group','aria-label':t('Filtrar arquivos')});
   const filterDefs=[
@@ -236,7 +271,8 @@ export function createChangeReviewController({
    ['referenced',t('Na conversa ({count})',{count:payload.summary?.referencedFiles||0})]
   ];
   for(const [id,label] of filterDefs){
-   const fbtn=button(label,()=>{activeFilter=id;render();},'cr-filter'+(activeFilter===id?' active':''));
+   const fbtn=button(label,()=>{activeFilter=id;render(`filter:${id}`);},'cr-filter'+(activeFilter===id?' active':''));
+   fbtn.dataset.crFocus=`filter:${id}`;
    fbtn.setAttribute('aria-pressed',String(activeFilter===id));
    filterBar.append(fbtn);
   }
@@ -268,8 +304,9 @@ export function createChangeReviewController({
    const item=button('',()=>{
     activeFilePath=file.path;
     activeHunkId=hunks[0]?.id||null;
-    render();
+    render(`file:${file.path}`);
    },'cr-file-item'+(file.path===activeFilePath?' active':'')+(fileReviewed?' reviewed':''));
+   item.dataset.crFocus=`file:${file.path}`;
    item.setAttribute('aria-current',file.path===activeFilePath?'true':'false');
 
    const topRow=el('div',{class:'cr-file-row'});
@@ -326,9 +363,13 @@ export function createChangeReviewController({
   diffPane.append(fileHeader);
 
   if(activeFile.binary){
-   diffPane.append(el('div',{class:'cr-state cr-empty'},el('p',{},t('Arquivo binário — visualização de diff indisponível.'))));
+   const binBox=el('div',{class:'cr-state cr-empty'});
+   binBox.append(el('p',{},t('Arquivo binário — visualização de diff indisponível.')));
+   diffPane.append(binBox);
   }else if(!activeFile.hunks?.length){
-   diffPane.append(el('div',{class:'cr-state cr-empty'},el('p',{},t('Sem trechos de texto alterados para exibir neste arquivo.'))));
+   const emptyBox=el('div',{class:'cr-state cr-empty'});
+   emptyBox.append(el('p',{},t('Sem trechos de texto alterados para exibir neste arquivo.')));
+   diffPane.append(emptyBox);
   }else{
    if(activeFile.truncated){
     diffPane.append(el('p',{class:'cr-notice'},t('Arquivo grande: exibindo os primeiros trechos disponíveis.')));
@@ -349,18 +390,21 @@ export function createChangeReviewController({
     const revBtn=button(reviewed?t('Revisado'):t('Marcar revisado'),()=>{
      reviewStore.toggleReviewed(activeFile.path,hunk.id);
      activeHunkId=hunk.id;
-     render();
+     render(`rev:${hunk.id}`);
     },'cr-btn cr-rev-btn'+(reviewed?' active':''));
+    revBtn.dataset.crFocus=`rev:${hunk.id}`;
     revBtn.setAttribute('aria-pressed',String(reviewed));
 
     const cmtBtn=button(t('Comentar'),()=>{
      openCommentKey=openCommentKey===commentKey?null:commentKey;
      editingCommentId=null;
+     draftCommentText='';
      activeHunkId=hunk.id;
      render();
      const input=container.querySelector('.cr-comment-input');
      input?.focus();
     },'cr-btn');
+    cmtBtn.dataset.crFocus=`cmt:${hunk.id}`;
     hunkActions.append(revBtn,cmtBtn);
     hunkHead.append(hunkActions);
     card.append(hunkHead);
@@ -415,9 +459,11 @@ export function createChangeReviewController({
        placeholder:t('Escreva um comentário local sobre este trecho…'),
        'aria-label':t('Comentário sobre o trecho')
       });
+      area.value=draftCommentText;
+      area.oninput=()=>{draftCommentText=area.value;};
       const formActions=el('div',{class:'cr-comment-actions'});
       const saveBtn=el('button',{type:'submit',class:'primary'},t('Salvar comentário'));
-      const cancelBtn=button(t('Cancelar'),()=>{openCommentKey=null;render();},'cr-btn');
+      const cancelBtn=button(t('Cancelar'),()=>{openCommentKey=null;draftCommentText='';render(`cmt:${hunk.id}`);},'cr-btn');
       formActions.append(saveBtn,cancelBtn);
       form.append(area,formActions);
       form.onsubmit=e=>{
@@ -429,7 +475,8 @@ export function createChangeReviewController({
         text:area.value
        })){
         openCommentKey=null;
-        render();
+        draftCommentText='';
+        render(`cmt:${hunk.id}`);
        }
       };
       commentBox.append(form);
@@ -443,10 +490,15 @@ export function createChangeReviewController({
 
   layout.append(fileList,diffPane);
   container.append(layout);
+  if(restoreKey){
+   const nextFocus=container.querySelector(`[data-cr-focus="${CSS.escape(restoreKey)}"]`);
+   nextFocus?.focus?.({preventScroll:true});
+  }
  }
 
  function handleKeydown(e){
   if(container.hidden)return;
+  if(document.querySelector('dialog[open],.sidebar.open'))return;
   const tag=document.activeElement?.tagName;
   if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||document.activeElement?.isContentEditable)return;
   if(e.metaKey||e.ctrlKey||e.altKey)return;

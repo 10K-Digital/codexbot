@@ -126,6 +126,15 @@ export function createReviewStore(storage,conversationId){
   getAllComments(){
    return [...data.comments];
   },
+  getOrphanedComments(files){
+   const validKeys=new Set();
+   for(const f of Array.isArray(files)?files:[]){
+    for(const h of Array.isArray(f.hunks)?f.hunks:[]){
+     validKeys.add(`${f.path}\0${h.id}`);
+    }
+   }
+   return data.comments.filter(c=>!validKeys.has(`${c.filePath}\0${c.hunkId}`));
+  },
   getProgress(files){
    const list=Array.isArray(files)?files:[];
    let totalHunks=0;
@@ -216,10 +225,10 @@ export function formatReviewForComposer({comments=[],files=[]}={}){
  return lines.join('\n').trim();
 }
 
-export function composeWithDraft(existingDraft,reviewText){
+export function composeWithDraft(existingDraft,reviewText,maxLength=32000){
  const review=String(reviewText||'').trim();
- if(!review)return String(existingDraft||'');
+ if(!review)return String(existingDraft||'').slice(0,maxLength);
  const current=String(existingDraft||'').trimEnd();
- if(!current)return review;
- return `${current}\n\n${review}`;
+ const combined=current?`${current}\n\n${review}`:review;
+ return combined.length>maxLength?combined.slice(0,maxLength):combined;
 }

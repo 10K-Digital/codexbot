@@ -104,7 +104,8 @@ function nav(){
 }
 function setTab(next){if(!tabMemory.set(selected,next))return;tab=next;all('[data-tab]').forEach(b=>{b.setAttribute('aria-selected',String(b.dataset.tab===tab));b.tabIndex=b.dataset.tab===tab?0:-1;});for(const name of ['chat','changes','skills','routines','activity','computer'])$('#'+name).hidden=name!==tab;lastRender='';panelKey='';renderPanel();}
 const changesCount=el('span',{class:'tab-count',id:'changes-count'});
-const changesTab=el('button',{id:'tab-changes','aria-controls':'changes',role:'tab','data-tab':'changes','aria-selected':'false',tabindex:'-1'},t('Alterações'),' ',changesCount);
+const changesTab=el('button',{id:'tab-changes','aria-controls':'changes',role:'tab','data-tab':'changes','aria-selected':'false',tabindex:'-1'},t('Alterações'));
+changesTab.append(' ',changesCount);
 $('#tab-chat').after(changesTab);
 const changesSection=el('section',{id:'changes','aria-labelledby':'tab-changes',class:'panel scroll-panel changes-panel',hidden:'',role:'tabpanel'});
 $('#chat').after(changesSection);

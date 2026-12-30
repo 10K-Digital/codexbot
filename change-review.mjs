@@ -19,12 +19,13 @@ const MAX_WALK_DEPTH=4;
 const FORBIDDEN_DIRS=new Set(['.git','.private','node_modules']);
 const FORBIDDEN_SEGMENT_RE=/^(?:\.env(?:\.|$)|(?:device-token|credentials|id_rsa|id_ed25519)(?:\.|$)|.+\.(?:pem|key|p12|pfx)$)/i;
 
-export function isForbiddenRelativePath(relativePath){
+export function isForbiddenRelativePath(relativePath,{excludeConversationsDir=false}={}){
  if(!relativePath||typeof relativePath!=='string')return true;
  const normalized=relativePath.replaceAll('\\','/');
  if(path.isAbsolute(normalized)||normalized.startsWith('/'))return true;
  const parts=normalized.split('/').filter(Boolean);
  if(!parts.length)return true;
+ if(excludeConversationsDir&&parts[0]==='conversations')return true;
  return parts.some(part=>part==='..'||part==='.'||FORBIDDEN_DIRS.has(part)||FORBIDDEN_SEGMENT_RE.test(part));
 }
 
@@ -143,8 +144,8 @@ function collectConversationRefs(messages){
  return map;
 }
 
-async function safeReadWorkspaceFile(baseReal,relativePath,maxBytes){
- if(isForbiddenRelativePath(relativePath))return null;
+async function safeReadWorkspaceFile(baseReal,relativePath,maxBytes,pathOpts={}){
+ if(isForbiddenRelativePath(relativePath,pathOpts))return null;
  const candidate=path.resolve(baseReal,relativePath);
  let resolved;
  try{
@@ -153,7 +154,7 @@ async function safeReadWorkspaceFile(baseReal,relativePath,maxBytes){
   return null;
  }
  const rel=path.relative(baseReal,resolved);
- if(!rel||path.isAbsolute(rel)||isForbiddenRelativePath(rel))return null;
+ if(!rel||path.isAbsolute(rel)||isForbiddenRelativePath(rel,pathOpts))return null;
  let handle;
  try{
   handle=await fs.open(resolved,constants.O_RDONLY|constants.O_NOFOLLOW);
@@ -184,13 +185,58 @@ async function safeReadWorkspaceFile(baseReal,relativePath,maxBytes){
  }
 }
 
-async function runGit(cwd,args){
+async function collectGitNeutralizationFlags(cwd){
+ const flags=[
+  '-c','core.fsmonitor=false',
+  '-c','core.hooksPath=/dev/null',
+  '-c','core.sshCommand=/bin/false',
+  '-c','core.pager=cat',
+  '-c','diff.external=',
+  '-c','diff.textconv=',
+  '-c','filter.lfs.clean=',
+  '-c','filter.lfs.smudge=',
+  '-c','filter.lfs.process='
+ ];
+ try{
+  const configPath=path.join(cwd,'.git','config');
+  const handle=await fs.open(configPath,constants.O_RDONLY|constants.O_NOFOLLOW);
+  try{
+   const stat=await handle.stat();
+   if(stat.isFile()&&stat.size<=64*1024){
+    const text=await handle.readFile({encoding:'utf8'});
+    const filterNames=new Set();
+    const diffNames=new Set();
+    for(const m of text.matchAll(/^\s*\[(filter|diff)\s+"([^"\r\n]+)"\]/gim)){
+     const kind=m[1].toLowerCase();
+     const name=m[2];
+     if(kind==='filter')filterNames.add(name);
+     else if(kind==='diff')diffNames.add(name);
+    }
+    for(const name of filterNames){
+     flags.push('-c',`filter.${name}.clean=`,'-c',`filter.${name}.smudge=`,'-c',`filter.${name}.process=`);
+    }
+    for(const name of diffNames){
+     flags.push('-c',`diff.${name}.textconv=`,'-c',`diff.${name}.command=`);
+    }
+   }
+  }finally{
+   await handle.close().catch(()=>{});
+  }
+ }catch{}
+ return flags;
+}
+
+async function runGit(cwd,args,extraFlags=[]){
  const env={
   ...process.env,
   GIT_CEILING_DIRECTORIES:path.dirname(cwd),
+  GIT_CONFIG_NOSYSTEM:'1',
+  GIT_CONFIG_GLOBAL:'/dev/null',
+  GIT_ATTR_NOSYSTEM:'1',
+  GIT_OPTIONAL_LOCKS:'0',
   GIT_TERMINAL_PROMPT:'0'
  };
- const {stdout}=await execFileAsync('git',args,{
+ const {stdout}=await execFileAsync('git',['--literal-pathspecs',...extraFlags,...args],{
   cwd,
   env,
   timeout:GIT_TIMEOUT_MS,
@@ -233,7 +279,7 @@ function parseGitStatusZ(output){
  return entries;
 }
 
-async function walkWorkspaceFiles(baseReal,dir,relPrefix,depth,results,maxFiles){
+async function walkWorkspaceFiles(baseReal,dir,relPrefix,depth,results,maxFiles,pathOpts={}){
  if(depth>MAX_WALK_DEPTH||results.length>=maxFiles)return;
  let entries;
  try{
@@ -246,10 +292,10 @@ async function walkWorkspaceFiles(baseReal,dir,relPrefix,depth,results,maxFiles)
   if(results.length>=maxFiles)return;
   if(entry.isSymbolicLink())continue;
   const rel=relPrefix?`${relPrefix}/${entry.name}`:entry.name;
-  if(isForbiddenRelativePath(rel))continue;
+  if(isForbiddenRelativePath(rel,pathOpts))continue;
   const full=path.join(dir,entry.name);
   if(entry.isDirectory()){
-   await walkWorkspaceFiles(baseReal,full,rel,depth+1,results,maxFiles);
+   await walkWorkspaceFiles(baseReal,full,rel,depth+1,results,maxFiles,pathOpts);
   }else if(entry.isFile()){
    results.push(rel);
   }
@@ -260,8 +306,10 @@ export async function collectWorkspaceChanges({
  workspace,
  messages=[],
  maxFiles=DEFAULT_MAX_FILES,
- maxFileBytes=DEFAULT_MAX_FILE_BYTES
+ maxFileBytes=DEFAULT_MAX_FILE_BYTES,
+ excludeConversationsDir=false
 }={}){
+ const pathOpts={excludeConversationsDir};
  const emptySummary={totalFiles:0,totalHunks:0,additions:0,deletions:0,referencedFiles:0};
  if(!workspace||typeof workspace!=='string'){
   return {supported:true,workspaceExists:false,mode:'empty',files:[],summary:emptySummary,truncated:false};
@@ -283,19 +331,20 @@ export async function collectWorkspaceChanges({
  let truncated=false;
 
  if(gitRoot){
+  const gitFlags=await collectGitNeutralizationFlags(baseReal);
   let statusOut='';
   try{
-   statusOut=await runGit(baseReal,['status','--porcelain=v1','-z','--untracked-files=all']);
+   statusOut=await runGit(baseReal,['status','--porcelain=v1','-z','--untracked-files=all'],gitFlags);
   }catch{
    statusOut='';
   }
-  const entries=parseGitStatusZ(statusOut).filter(e=>!isForbiddenRelativePath(e.path));
+  const entries=parseGitStatusZ(statusOut).filter(e=>!isForbiddenRelativePath(e.path,pathOpts)&&(!e.oldPath||!isForbiddenRelativePath(e.oldPath,pathOpts)));
   if(entries.length>maxFiles)truncated=true;
   const limited=entries.slice(0,maxFiles);
 
   let hasHead=true;
   try{
-   await runGit(baseReal,['rev-parse','--verify','HEAD']);
+   await runGit(baseReal,['rev-parse','--verify','HEAD'],gitFlags);
   }catch{
    hasHead=false;
   }
@@ -303,7 +352,7 @@ export async function collectWorkspaceChanges({
   for(const entry of limited){
    const messageRefs=refMap.get(entry.path)||[];
    if(entry.status==='untracked'){
-    const info=await safeReadWorkspaceFile(baseReal,entry.path,maxFileBytes);
+    const info=await safeReadWorkspaceFile(baseReal,entry.path,maxFileBytes,pathOpts);
     if(!info)continue;
     if(info.binary){
      files.push({
@@ -339,9 +388,9 @@ export async function collectWorkspaceChanges({
    let diffText='';
    try{
     const args=hasHead
-     ? ['diff','HEAD','--no-ext-diff','--no-color','-U3','--',entry.path]
-     : ['diff','--cached','--no-ext-diff','--no-color','-U3','--',entry.path];
-    diffText=await runGit(baseReal,args);
+     ? ['diff','HEAD','--no-ext-diff','--no-textconv','--no-color','-U3','--',entry.path]
+     : ['diff','--cached','--no-ext-diff','--no-textconv','--no-color','-U3','--',entry.path];
+    diffText=await runGit(baseReal,args,gitFlags);
    }catch{
     diffText='';
    }
@@ -355,7 +404,7 @@ export async function collectWorkspaceChanges({
      else if(l.type==='del')deletions++;
     }
    }
-   const statInfo=entry.status==='deleted'?null:await safeReadWorkspaceFile(baseReal,entry.path,maxFileBytes);
+   const statInfo=entry.status==='deleted'?null:await safeReadWorkspaceFile(baseReal,entry.path,maxFileBytes,pathOpts);
    files.push({
     path:entry.path,
     oldPath:entry.oldPath||undefined,
@@ -372,7 +421,7 @@ export async function collectWorkspaceChanges({
   }
  }else{
   const discovered=[];
-  await walkWorkspaceFiles(baseReal,baseReal,'',0,discovered,maxFiles+1);
+  await walkWorkspaceFiles(baseReal,baseReal,'',0,discovered,maxFiles+1,pathOpts);
   if(discovered.length>maxFiles){
    truncated=true;
    discovered.length=maxFiles;
@@ -384,7 +433,7 @@ export async function collectWorkspaceChanges({
    return a.localeCompare(b);
   });
   for(const rel of ordered){
-   const info=await safeReadWorkspaceFile(baseReal,rel,maxFileBytes);
+   const info=await safeReadWorkspaceFile(baseReal,rel,maxFileBytes,pathOpts);
    if(!info)continue;
    const messageRefs=refMap.get(rel)||[];
    if(info.binary){
