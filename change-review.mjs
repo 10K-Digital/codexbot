@@ -217,24 +217,34 @@ const BASE_GIT_OVERRIDES=[
 
 async function collectGitConfigOverrides(cwd){
  const overrides=[...BASE_GIT_OVERRIDES];
- const seen=new Set(overrides.map(([k])=>k.toLowerCase()));
+ const seen=new Set(overrides.map(([k])=>k));
+ const decoder=new TextDecoder('utf-8',{fatal:true});
  const {stdout}=await execFileAsync('git',['config','--list','--includes','-z'],{
   cwd,
   env:buildGitEnv(cwd,BASE_GIT_OVERRIDES),
   timeout:GIT_TIMEOUT_MS,
   maxBuffer:GIT_MAX_BUFFER,
-  encoding:'utf8'
+  encoding:'buffer'
  });
- for(const entry of stdout.split('\0')){
-  if(!entry)continue;
-  const nl=entry.indexOf('\n');
-  const key=nl>=0?entry.slice(0,nl):entry;
-  if(!key)continue;
+ let start=0;
+ while(start<stdout.length){
+  let end=stdout.indexOf(0,start);
+  if(end<0)end=stdout.length;
+  const entryBuf=stdout.subarray(start,end);
+  start=end+1;
+  if(!entryBuf.length)continue;
+  const nl=entryBuf.indexOf(10);
+  const keyBuf=nl>=0?entryBuf.subarray(0,nl):entryBuf;
+  if(!keyBuf.length)continue;
+  const key=decoder.decode(keyBuf);
+  if(seen.has(key))continue;
   const lower=key.toLowerCase();
-  if(seen.has(lower))continue;
-  if(/^filter\..+\.(?:clean|smudge|process)$/.test(lower)||/^diff\..+\.(?:textconv|command)$/.test(lower)){
-   seen.add(lower);
+  if(/^filter\..*\.(?:clean|smudge|process)$/.test(lower)||/^diff\..*\.(?:textconv|command)$/.test(lower)){
+   seen.add(key);
    overrides.push([key,'']);
+  }else if(/^filter\..*\.required$/.test(lower)){
+   seen.add(key);
+   overrides.push([key,'false']);
   }
  }
  return overrides;

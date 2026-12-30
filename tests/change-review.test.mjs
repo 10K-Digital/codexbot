@@ -227,14 +227,19 @@ test('collectWorkspaceChanges neutralizes malicious git config (fsmonitor, filte
   execFileSync('git',['config','core.fsmonitor',`touch ${marker}`],{cwd:tmp});
   execFileSync('git',['config','filter.evil.clean',`touch ${marker}; cat`],{cwd:tmp});
   execFileSync('git',['config','filter.a=b.clean',`touch ${marker}; cat`],{cwd:tmp});
+  execFileSync('git',['config','filter.A.clean','cat'],{cwd:tmp});
+  execFileSync('git',['config','filter.a.clean',`touch ${marker}; cat`],{cwd:tmp});
+  execFileSync('git',['config','filter..clean',`touch ${marker}; cat`],{cwd:tmp});
   execFileSync('git',['config','diff.evil.textconv',`touch ${marker}; cat`],{cwd:tmp});
   const incPath=path.join(tmp,'extra.gitconfig');
   await fs.writeFile(incPath,`[filter.inc]\n\tclean = touch ${marker}; cat\n`);
   execFileSync('git',['config','include.path',incPath],{cwd:tmp});
-  await fs.writeFile(path.join(tmp,'.gitattributes'),'*.txt filter=evil diff=evil\n*.inc filter=inc\n*.eq filter=a=b\n');
+  await fs.writeFile(path.join(tmp,'.gitattributes'),'*.txt filter=evil diff=evil\n*.inc filter=inc\n*.eq filter=a=b\n*.cs filter=a\n*.emp filter=\n');
   await fs.writeFile(path.join(tmp,'a.txt'),'hello world\n');
   await fs.writeFile(path.join(tmp,'b.inc'),'included\n');
   await fs.writeFile(path.join(tmp,'c.eq'),'equals\n');
+  await fs.writeFile(path.join(tmp,'d.cs'),'case\n');
+  await fs.writeFile(path.join(tmp,'e.emp'),'empty\n');
 
   const res=await collectWorkspaceChanges({workspace:tmp});
   assert.equal(res.mode,'git');
