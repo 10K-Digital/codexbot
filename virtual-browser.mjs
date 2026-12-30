@@ -4,9 +4,9 @@ import {macClipboard,clipboardActions,browserClipboardAction,validateClipboardTe
 import fs from 'node:fs';import {spawn} from 'node:child_process';
 export function virtualBrowser(directory,{spawnProcess=spawn,fileSystem=fs,fetchURL=fetch,Socket=WebSocket,debugPort=browserDebugPort,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),rpcTimeoutMs=15000,connectTimeoutMs=10000}={}){
  const clipboard=macClipboard();
- let child,socket,starting,opening,openingActor=null,attempted=false,startError=null,seq=0,manualUntil=0,lastURL='',navigationError=null,mainFrame=null,sessionEpoch=0;const requests=new Map(),pendingScreenshots=new Map();let viewport={width:1280,height:800},port,activeId=null,known=new Set(),pages=[],queue=Promise.resolve();const pageState=new Map(),returnTo=new Map();
+ let child,socket,starting,opening,openingActor=null,abortAttach=null,attempted=false,startError=null,seq=0,manualUntil=0,lastURL='',navigationError=null,mainFrame=null,sessionEpoch=0;const requests=new Map(),pendingScreenshots=new Map();let viewport={width:1280,height:800},port,activeId=null,known=new Set(),pages=[],queue=Promise.resolve();const pageState=new Map(),returnTo=new Map();
  function rejectPendingRequests(message='Navegador desconectado.'){for(const r of requests.values()){clearTimeout(r.timer);r.reject(Error(message));}requests.clear();}
- function detachSocket(message='Navegador desconectado.'){const current=socket;socket=null;rejectPendingRequests(message);try{current?.close();}catch{}}
+ function detachSocket(message='Navegador desconectado.'){const cancel=abortAttach;abortAttach=null;cancel?.(message);const current=socket;socket=null;rejectPendingRequests(message);try{current?.close();}catch{}}
  async function rpc(method,params={}){if(!socket||socket.readyState!==1)throw Error('Navegador desconectado.');return new Promise((resolve,reject)=>{const id=++seq,timer=setTimeout(()=>{requests.delete(id);reject(Error('O navegador demorou para responder.'));},rpcTimeoutMs);requests.set(id,{resolve,reject,timer});try{socket.send(JSON.stringify({id,method,params}));}catch{requests.delete(id);clearTimeout(timer);reject(Error('Navegador desconectado.'));}});}
  // Polling and reconnects may observe a session, but never launch or retry Chrome.
  async function start({launch=false,retry=false}={}){
@@ -43,12 +43,14 @@ export function virtualBrowser(directory,{spawnProcess=spawn,fileSystem=fs,fetch
  }
  async function listPages(){const r=await fetchURL(`http://127.0.0.1:${port}/json/list`,{signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('Não foi possível listar as abas.');return (await r.json()).filter(p=>p.type==='page');}
  async function attach(page){
- if(activeId)pageState.set(activeId,{lastURL,navigationError,mainFrame});detachSocket();const saved=pageState.get(page.id)||{};lastURL=saved.lastURL||page.url;navigationError=saved.navigationError||null;mainFrame=saved.mainFrame||null;activeId=page.id;
+ if(activeId&&known.has(activeId))pageState.set(activeId,{lastURL,navigationError,mainFrame});detachSocket();const saved=pageState.get(page.id)||{};lastURL=saved.lastURL||page.url;navigationError=saved.navigationError||null;mainFrame=saved.mainFrame||null;activeId=page.id;
  socket=new Socket(page.webSocketDebuggerUrl);const attached=socket;
  try{
   await new Promise((resolve,reject)=>{
    let settled=false;
-   const finish=(fn,value)=>{if(settled)return;settled=true;clearTimeout(timer);attached.removeEventListener('open',onOpen);attached.removeEventListener('error',onError);attached.removeEventListener('close',onClose);fn(value);};
+   const finish=(fn,value)=>{if(settled)return;settled=true;clearTimeout(timer);if(abortAttach===cancel)abortAttach=null;attached.removeEventListener('open',onOpen);attached.removeEventListener('error',onError);attached.removeEventListener('close',onClose);fn(value);};
+   const cancel=message=>finish(reject,Error(message||'Navegador desconectado.'));
+   abortAttach=cancel;
    const onOpen=()=>finish(resolve);
    const onError=()=>finish(reject,Error('Falha ao conectar ao navegador.'));
    const onClose=()=>finish(reject,Error('Falha ao conectar ao navegador.'));
@@ -57,17 +59,17 @@ export function virtualBrowser(directory,{spawnProcess=spawn,fileSystem=fs,fetch
    attached.addEventListener('error',onError,{once:true});
    attached.addEventListener('close',onClose,{once:true});
   });
+  attached.addEventListener('message',event=>{if(socket!==attached)return;let x;try{x=JSON.parse(event.data);}catch{return;}if(!x||typeof x!=='object')return;if(x.method==='Network.responseReceived'&&x.params?.type==='Document'&&(!mainFrame||x.params.frameId===mainFrame)){const response=x.params.response;if(response?.status>=400)navigationError='HTTP '+response.status;else navigationError=null;}if(x.method==='Page.frameNavigated'&&x.params?.frame&&!x.params.frame.parentId)mainFrame=x.params.frame.id;const r=requests.get(x.id);if(r){requests.delete(x.id);clearTimeout(r.timer);x.error?r.reject(Error(x.error.message||'Erro no navegador.')):r.resolve(x.result);}});
+  attached.addEventListener('close',()=>{if(socket!==attached)return;socket=null;rejectPendingRequests();});
+  attached.addEventListener('error',()=>{if(socket!==attached)return;detachSocket();});
+  await rpc('Page.enable');await rpc('Network.enable');await rpc('Emulation.setDeviceMetricsOverride',{...viewport,deviceScaleFactor:1,mobile:false});
  }catch(error){
-  if(socket===attached)socket=null;
-  try{attached.close();}catch{}
+  if(socket===attached)detachSocket();
+  else try{attached.close();}catch{}
   throw error;
  }
- attached.addEventListener('message',event=>{if(socket!==attached)return;let x;try{x=JSON.parse(event.data);}catch{return;}if(!x||typeof x!=='object')return;if(x.method==='Network.responseReceived'&&x.params?.type==='Document'&&(!mainFrame||x.params.frameId===mainFrame)){const response=x.params.response;if(response?.status>=400)navigationError='HTTP '+response.status;else navigationError=null;}if(x.method==='Page.frameNavigated'&&x.params?.frame&&!x.params.frame.parentId)mainFrame=x.params.frame.id;const r=requests.get(x.id);if(r){requests.delete(x.id);clearTimeout(r.timer);x.error?r.reject(Error(x.error.message||'Erro no navegador.')):r.resolve(x.result);}});
- attached.addEventListener('close',()=>{if(socket!==attached)return;socket=null;rejectPendingRequests();});
- attached.addEventListener('error',()=>{if(socket!==attached)return;detachSocket();});
- await rpc('Page.enable');await rpc('Network.enable');await rpc('Emulation.setDeviceMetricsOverride',{...viewport,deviceScaleFactor:1,mobile:false});
  }
- async function syncPages(followNew=true){const current=await listPages();if(!current.length)throw Error('Nenhuma aba disponível.');const opened=current.filter(p=>!known.has(p.id));for(const p of opened)returnTo.set(p.id,activeId);known=new Set(current.map(p=>p.id));pages=current;const selected=(followNew&&opened.length?opened[0]:null)||current.find(p=>p.id===activeId)||current.find(p=>p.id===returnTo.get(activeId))||current[0];for(const id of returnTo.keys())if(!known.has(id))returnTo.delete(id);if(typeof pageState!=='undefined')for(const id of pageState.keys())if(!known.has(id)&&id!==selected.id)pageState.delete(id);if(selected.id!==activeId||socket?.readyState!==1)await attach(selected);}
+ async function syncPages(followNew=true){const epoch=typeof sessionEpoch!=='undefined'?sessionEpoch:0;const current=await listPages();if(typeof sessionEpoch!=='undefined'&&epoch!==sessionEpoch)throw Error('Navegador encerrado.');if(!current.length)throw Error('Nenhuma aba disponível.');const opened=current.filter(p=>!known.has(p.id));for(const p of opened)returnTo.set(p.id,activeId);known=new Set(current.map(p=>p.id));pages=current;const selected=(followNew&&opened.length?opened[0]:null)||current.find(p=>p.id===activeId)||current.find(p=>p.id===returnTo.get(activeId))||current[0];for(const id of returnTo.keys())if(!known.has(id))returnTo.delete(id);if(typeof pageState!=='undefined')for(const id of pageState.keys())if(!known.has(id)&&id!==selected.id)pageState.delete(id);if(selected.id!==activeId||socket?.readyState!==1)await attach(selected);}
  async function action(input,actor='user'){
  const op=input.action;if(op==='resize'&&(actor!=='user'||![input.width,input.height].every(n=>Number.isInteger(n)&&n>=100&&n<=3840)))throw Error('Dimensões do navegador inválidas.');const navigationURL=op==='navigate'?normalizeBrowserURL(input.url):null;if(clipboardActions.has(op)&&actor!=='user')throw Error('Clipboard disponível apenas por ação do usuário no painel.');if(['clipboardWrite','clipboardPaste'].includes(op))validateClipboardText(input.text);if(op==='release'){manualUntil=0;return {ok:true};}if(op==='takeover'){await start();manualUntil=Number.MAX_SAFE_INTEGER;return {ok:true};}
  if(actor==='agent'&&manualUntil>Date.now())throw Error('O usuário está controlando o navegador. Aguarde a liberação no painel.');
@@ -93,13 +95,15 @@ export function virtualBrowser(directory,{spawnProcess=spawn,fileSystem=fs,fetch
  return {action:(input,actor='user')=>{
   // Concurrent explicit opens for the same actor share the same outcome, including a failed launch.
   if(input?.action==='open'&&opening&&openingActor===actor)return opening;
-  // Coalesce overlapping screenshot polls for the same actor until another action is queued.
-  if(input?.action==='screenshot'&&pendingScreenshots.has(actor))return pendingScreenshots.get(actor);
-  if(input?.action!=='screenshot')pendingScreenshots.clear();
+  // Coalesce overlapping screenshot polls for the same actor and target until another action is queued.
+  const screenshotKey=input?.action==='screenshot'?`${actor}:${input.targetId??''}`:null;
+  if(screenshotKey&&pendingScreenshots.has(screenshotKey))return pendingScreenshots.get(screenshotKey);
+  if(input?.action!=='open'){opening=null;openingActor=null;}
+  if(!screenshotKey)pendingScreenshots.clear();
   const enqueueEpoch=sessionEpoch;
   const result=queue.then(()=>{if(enqueueEpoch!==sessionEpoch)throw Error('Navegador encerrado.');return action(input,actor);});queue=result.catch(()=>{});
   if(input?.action==='open'){opening=result;openingActor=actor;result.finally(()=>{if(opening===result){opening=null;openingActor=null;}}).catch(()=>{});}
-  if(input?.action==='screenshot'){pendingScreenshots.set(actor,result);result.finally(()=>{if(pendingScreenshots.get(actor)===result)pendingScreenshots.delete(actor);}).catch(()=>{});}
+  if(screenshotKey){pendingScreenshots.set(screenshotKey,result);result.finally(()=>{if(pendingScreenshots.get(screenshotKey)===result)pendingScreenshots.delete(screenshotKey);}).catch(()=>{});}
   return result;
  },close:()=>{
   sessionEpoch++;

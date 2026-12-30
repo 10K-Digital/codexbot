@@ -143,28 +143,54 @@ test('attach handshake times out and closes hung sockets instead of deadlocking 
 
 test('close() rejects pending RPCs immediately and cancels an in-flight startup without leaking processes',async()=>{
  const page={id:'page',type:'page',url:'about:blank',webSocketDebuggerUrl:'ws://127.0.0.1:9222/page'};
- let releaseDebugPort;
+ let markDebugPortEntered,releaseDebugPort;
+ const debugPortEntered=new Promise(resolve=>{markDebugPortEntered=resolve;});
  const debugPortGate=new Promise(resolve=>{releaseDebugPort=resolve;});
- const children=[];
+ const childrenBeforeSpawn=[];
  const browserStarting=virtualBrowser('/test/isolated-profile',{
   fileSystem:{existsSync:()=>true,mkdirSync:()=>{}},
-  debugPort:async()=>{await debugPortGate;return 9222;},
-  spawnProcess:()=>{const c=new EventEmitter();c.exitCode=null;c.signalCode=null;c.kill=()=>{c.killed=true;c.exitCode=0;c.emit('exit',0);};children.push(c);return c;},
+  debugPort:async()=>{markDebugPortEntered();await debugPortGate;return 9222;},
+  wait:async()=>{},
+  spawnProcess:()=>{const c=new EventEmitter();c.exitCode=null;c.signalCode=null;c.kill=()=>{c.killed=true;c.exitCode=0;c.emit('exit',0);};childrenBeforeSpawn.push(c);return c;},
   fetchURL:async()=>({ok:true,json:async()=>[page]}),
  });
  const openPromise=browserStarting.action({action:'open'});
+ await debugPortEntered;
  browserStarting.close();
  releaseDebugPort();
  await assert.rejects(openPromise,/encerrado/);
- assert.equal(children.length,0);
+ assert.equal(childrenBeforeSpawn.length,0);
 
- let blockScreenshot=false;
+ let markListEntered,releaseList;
+ const listEntered=new Promise(resolve=>{markListEntered=resolve;});
+ const listGate=new Promise(resolve=>{releaseList=resolve;});
+ const childrenAfterSpawn=[];
+ const browserListing=virtualBrowser('/test/isolated-profile',{
+  fileSystem:{existsSync:()=>true,mkdirSync:()=>{}},
+  debugPort:async()=>9222,wait:async()=>{},
+  spawnProcess:()=>{const c=new EventEmitter();c.exitCode=null;c.signalCode=null;c.kill=()=>{c.killed=true;c.exitCode=0;c.emit('exit',0);};childrenAfterSpawn.push(c);return c;},
+  fetchURL:async url=>{
+   if(url.endsWith('/json/version'))return {ok:true,json:async()=>({webSocketDebuggerUrl:'ws://127.0.0.1:9222'})};
+   markListEntered();await listGate;
+   return {ok:true,json:async()=>[page]};
+  },
+ });
+ const listOpen=browserListing.action({action:'open'});
+ await listEntered;
+ browserListing.close();
+ releaseList();
+ await assert.rejects(listOpen,/encerrado/);
+ assert.equal(childrenAfterSpawn.length,1);
+ assert.equal(childrenAfterSpawn[0].killed,true);
+
+ let blockScreenshot=false,markShotSent;
+ const shotSent=new Promise(resolve=>{markShotSent=resolve;});
  class StallingSocket extends EventTarget{
   readyState=1;
   constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('open')));}
   send(raw){
    const {id,method}=JSON.parse(raw);
-   if(method==='Page.captureScreenshot'&&blockScreenshot)return;
+   if(method==='Page.captureScreenshot'&&blockScreenshot){markShotSent();return;}
    const result=method==='Page.getFrameTree'?{frameTree:{frame:{url:page.url}}}:{data:'img'};
    queueMicrotask(()=>this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({id,result})})));
   }
@@ -179,12 +205,12 @@ test('close() rejects pending RPCs immediately and cancels an in-flight startup 
  await browserPending.action({action:'open'});
  blockScreenshot=true;
  const shot=browserPending.action({action:'screenshot'});
- await new Promise(resolve=>setTimeout(resolve,10));
+ await shotSent;
  browserPending.close();
  await assert.rejects(shot,/encerrado/);
 });
 
-test('overlapping screenshot polls coalesce into one capture and reset after state-changing actions',async()=>{
+test('overlapping screenshot polls coalesce by actor and targetId, and reset after state-changing actions',async()=>{
  const h=harness();
  await h.browser.action({action:'open'});
  const before=h.calls.filter(c=>c.method==='Page.captureScreenshot').length;
@@ -197,15 +223,55 @@ test('overlapping screenshot polls coalesce into one capture and reset after sta
  assert.equal(shots[0].image,shots[1].image);
  assert.equal(h.calls.filter(c=>c.method==='Page.captureScreenshot').length-before,1);
 
+ const [validTarget,staleTarget]=await Promise.allSettled([
+  h.browser.action({action:'screenshot',targetId:'page'}),
+  h.browser.action({action:'screenshot',targetId:'other-tab'}),
+ ]);
+ assert.equal(validTarget.status,'fulfilled');
+ assert.equal(staleTarget.status,'rejected');
+ assert.match(staleTarget.reason.message,/aba mudou/);
+
  const first=h.browser.action({action:'screenshot'});
  const click=h.browser.action({action:'click',x:10,y:10});
  const second=h.browser.action({action:'screenshot'});
  await Promise.all([first,click,second]);
- assert.equal(h.calls.filter(c=>c.method==='Page.captureScreenshot').length-before,3);
+ assert.equal(h.calls.filter(c=>c.method==='Page.captureScreenshot').length-before,4);
  h.browser.close();
 });
 
-test('concurrent open coalescing isolates actors so agents cannot bypass manual control',async()=>{
+test('failed attach setup RPC discards the partially configured socket so the next attempt re-attaches cleanly',async()=>{
+ const page={id:'page',type:'page',url:'about:blank',webSocketDebuggerUrl:'ws://127.0.0.1:9222/page'};
+ let failNetworkEnable=true,socketsCreated=0,socketsClosed=0;
+ class FlakySetupSocket extends EventTarget{
+  readyState=1;
+  constructor(){super();socketsCreated++;queueMicrotask(()=>this.dispatchEvent(new Event('open')));}
+  send(raw){
+   const {id,method}=JSON.parse(raw);
+   if(method==='Network.enable'&&failNetworkEnable){
+    queueMicrotask(()=>this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({id,error:{message:'network init failed'}})})));
+    return;
+   }
+   const result=method==='Page.getFrameTree'?{frameTree:{frame:{url:page.url}}}:{};
+   queueMicrotask(()=>this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({id,result})})));
+  }
+  close(){socketsClosed++;this.readyState=3;}
+ }
+ const browser=virtualBrowser('/test/isolated-profile',{
+  fileSystem:{existsSync:()=>true,mkdirSync:()=>{}},
+  Socket:FlakySetupSocket,debugPort:async()=>9222,wait:async()=>{},
+  spawnProcess:()=>{const c=new EventEmitter();c.exitCode=null;c.signalCode=null;c.kill=()=>{c.killed=true;c.exitCode=0;c.emit('exit',0);};return c;},
+  fetchURL:async url=>url.endsWith('/json/version')?{ok:true,json:async()=>({webSocketDebuggerUrl:'ws://127.0.0.1:9222'})}:{ok:true,json:async()=>[page]},
+ });
+ await assert.rejects(browser.action({action:'open'}),/network init failed/);
+ assert.equal(socketsCreated,1);
+ assert.equal(socketsClosed,1);
+ failNetworkEnable=false;
+ await browser.action({action:'open'});
+ assert.equal(socketsCreated,2);
+ browser.close();
+});
+
+test('concurrent open coalescing isolates actors and resets after intervening actions',async()=>{
  const h=harness();
  await h.browser.action({action:'open'});
  await h.browser.action({action:'takeover'});
@@ -216,5 +282,11 @@ test('concurrent open coalescing isolates actors so agents cannot bypass manual 
  assert.equal(userOpen.status,'fulfilled');
  assert.equal(agentOpen.status,'rejected');
  assert.match(agentOpen.reason.message,/usuário está controlando/);
+
+ const firstOpen=h.browser.action({action:'open'});
+ const nav=h.browser.action({action:'navigate',url:'https://example.com'});
+ const secondOpen=h.browser.action({action:'open'});
+ await Promise.all([firstOpen,nav,secondOpen]);
+ assert.notEqual(firstOpen,secondOpen);
  h.browser.close();
 });
