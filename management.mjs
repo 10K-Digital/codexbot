@@ -68,7 +68,8 @@ export function management({catalog,state,root,persist,byAgent,resetAgent}){
   if(isNativeSkill(skill))throw Error('Skills nativas são gerenciadas pelo sistema e não podem ser excluídas.');
   const affected=catalog.agents.filter(a=>a.skills?.includes(id));
   const archive=path.join(root,'.runtime/deleted-skills');fs.mkdirSync(archive,{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(archive,randomUUID()+'.json'),JSON.stringify({skill,agentIds:affected.map(a=>a.id),instructions:skill.path&&fs.existsSync(skill.path)?fs.readFileSync(skill.path,'utf8'):null,deletedAt:new Date().toISOString()},null,2),{mode:0o600});
+  let archivedInstructions=null;if(skill.path){try{archivedInstructions=readTextFile(skill.path,'');}catch{archivedInstructions=null;}}
+  fs.writeFileSync(path.join(archive,randomUUID()+'.json'),JSON.stringify({skill,agentIds:affected.map(a=>a.id),instructions:archivedInstructions,deletedAt:new Date().toISOString()},null,2),{mode:0o600});
   const previousSkills=catalog.skills,previousAgentSkills=affected.map(a=>[a,a.skills]);
   catalog.skills=catalog.skills.filter(s=>s.id!==id);for(const a of affected)a.skills=a.skills.filter(s=>s!==id);
   try{save();}catch(e){catalog.skills=previousSkills;for(const [a,skills] of previousAgentSkills)a.skills=skills;throw e;}

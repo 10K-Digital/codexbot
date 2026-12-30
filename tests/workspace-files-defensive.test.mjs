@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {EventEmitter} from 'node:events';
+import {Writable} from 'node:stream';
 import {byteRange,createAttachmentStore} from '../attachments.mjs';
 import {management} from '../management.mjs';
 
@@ -62,10 +63,25 @@ test('attachments: materialize validates inputs, writes atomically with 0600, an
  assert.throws(()=>store.materialize([],'owner',''),/Workspace inválido/);
 
  const file=await store.upload([Buffer.from('hello workspace')],'report.txt','owner');
+ // Set source to 0644 to verify materialize actively enforces 0600 on destination
+ fs.chmodSync(path.join(uploadDir,file.id),0o644);
  const materialized=store.materialize([file.id],'owner',cwd);
  assert.equal(materialized.length,1);
  assert.equal(fs.readFileSync(materialized[0].path,'utf8'),'hello workspace');
  assert.equal(fs.statSync(materialized[0].path).mode&0o777,0o600);
+
+ // Reusing an already materialized regular file succeeds without overwriting
+ const reused=store.materialize([file.id],'owner',cwd);
+ assert.equal(reused[0].path,materialized[0].path);
+
+ // Symlinked anexos directory must be rejected, never followed
+ const badCwd=path.join(dir,'workspace-symlink');
+ const outsideDir=path.join(dir,'outside-dir');
+ fs.mkdirSync(badCwd,{recursive:true});
+ fs.mkdirSync(outsideDir,{recursive:true});
+ fs.symlinkSync(outsideDir,path.join(badCwd,'anexos'));
+ assert.throws(()=>store.materialize([file.id],'owner',badCwd),/Diretório de anexos inválido/);
+ assert.equal(fs.readdirSync(outsideDir).length,0);
 
  // Dangling symlink at destination must be rejected, never followed
  const file2=await store.upload([Buffer.from('secret data')],'notes.txt','owner');
@@ -124,6 +140,36 @@ test('attachments: serve rejects symlinks, uses disk size, and cleans up stream 
  store.serve({headers:{},url:'/api/files/'+uploaded.id,method:'HEAD'},headRes,uploaded.id);
  assert.equal(headStatus,200);
  assert.equal(headHeaders['Content-Length'],10);
+
+ // GET with Range (206) serves exact slice using disk size
+ const chunks=[];
+ const rangeHeaders={};
+ let rangeStatus=0;
+ await new Promise((resolve,reject)=>{
+  const rangeRes=Object.assign(new Writable({write(chunk,_enc,cb){chunks.push(chunk);cb();}}),{
+   setHeader(k,v){rangeHeaders[k]=v;},
+   removeHeader(k){delete rangeHeaders[k];},
+   writeHead(code,h){rangeStatus=code;if(h)Object.assign(rangeHeaders,h);}
+  });
+  rangeRes.on('finish',resolve);
+  rangeRes.on('error',reject);
+  store.serve({headers:{range:'bytes=2-5'},url:'/api/files/'+uploaded.id,method:'GET'},rangeRes,uploaded.id);
+ });
+ assert.equal(rangeStatus,206);
+ assert.equal(rangeHeaders['Content-Range'],'bytes 2-5/10');
+ assert.equal(Buffer.concat(chunks).toString('utf8'),'3456');
+
+ // Response error destroys the underlying file read stream
+ const errRes=Object.assign(new Writable({write(_chunk,_enc,cb){cb();}}),{
+  setHeader(){},removeHeader(){},writeHead(){}
+ });
+ let attachedStream=null;
+ errRes.on('pipe',src=>{attachedStream=src;});
+ store.serve({headers:{},url:'/api/files/'+uploaded.id,method:'GET'},errRes,uploaded.id);
+ assert.ok(attachedStream);
+ errRes.on('error',()=>{});
+ errRes.emit('error',new Error('client reset'));
+ assert.equal(attachedStream.destroyed,true);
 });
 
 test('management: skill writes atomically with 0600 backups and readSkill rejects symlinks and oversized files',t=>{
@@ -137,8 +183,10 @@ test('management: skill writes atomically with 0600 backups and readSkill reject
  const entry=catalog.skills.find(s=>s.id===created.id);
  assert.equal(fs.statSync(entry.path).mode&0o777,0o600);
 
- // Two rapid updates produce two distinct 0600 backups
+ // Two rapid updates produce two distinct 0600 backups (even if source had 0644)
+ fs.chmodSync(entry.path,0o644);
  manage.skill({id:created.id,name:'Audit Skill',description:'Test',instructions:'v2 instructions'});
+ fs.chmodSync(entry.path,0o644);
  manage.skill({id:created.id,name:'Audit Skill',description:'Test',instructions:'v3 instructions'});
  const backupDir=path.join(root,'.runtime/skill-history');
  const backups=fs.readdirSync(backupDir);
@@ -149,11 +197,15 @@ test('management: skill writes atomically with 0600 backups and readSkill reject
  fs.writeFileSync(entry.path,'x'.repeat(600*1024),{mode:0o600});
  assert.throws(()=>manage.readSkill(created.id),/não estão disponíveis/);
 
- // Symlinked skill file is rejected by both readSkill and skill()
+ // Symlinked skill file is rejected by readSkill and skill(), and deleteSkill archives instructions: null
  const outside=path.join(root,'outside.md');
  fs.writeFileSync(outside,'secret');
  fs.rmSync(entry.path);
  fs.symlinkSync(outside,entry.path);
  assert.throws(()=>manage.readSkill(created.id),/não estão disponíveis/);
  assert.throws(()=>manage.skill({id:created.id,name:'Audit Skill',description:'Test',instructions:'v4'}),/Arquivo de skill inválido/);
+ manage.deleteSkill({id:created.id});
+ const deletedDir=path.join(root,'.runtime/deleted-skills');
+ const archived=JSON.parse(fs.readFileSync(path.join(deletedDir,fs.readdirSync(deletedDir)[0]),'utf8'));
+ assert.equal(archived.instructions,null);
 });

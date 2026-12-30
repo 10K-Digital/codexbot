@@ -29,10 +29,10 @@ export function createAttachmentStore({directory,records,persist,frameOrigins=[]
  async function upload(iterable,name,owner='owner'){
   if(!iterable||(typeof iterable[Symbol.asyncIterator]!=='function'&&typeof iterable[Symbol.iterator]!=='function'))throw Error('Fluxo de arquivo inválido.');
   if(storedBytes()+inFlightBytes>=maxStorage)throw Error('O armazenamento de anexos atingiu 2 GB.');
-  const id=randomUUID(),file=path.join(directory,id),handle=await fs.promises.open(file,'wx',0o600);let size=0,head=Buffer.alloc(0);
-  try{for await(const chunk of iterable){const b=Buffer.from(chunk);if(size+b.length>MAX_FILE)throw Error('O limite por arquivo é 100 MB.');if(storedBytes()+inFlightBytes+b.length>maxStorage)throw Error('O armazenamento de anexos atingiu 2 GB.');size+=b.length;inFlightBytes+=b.length;if(head.length<4096)head=Buffer.concat([head,b.subarray(0,4096-head.length)]);let offset=0;while(offset<b.length){const {bytesWritten}=await handle.write(b,offset,b.length-offset);if(!bytesWritten)throw Error('Falha ao gravar arquivo.');offset+=bytesWritten;}}if(!size)throw Error('Arquivo vazio.');}
-  catch(e){inFlightBytes=Math.max(0,inFlightBytes-size);await handle.close().catch(()=>{});fs.rmSync(file,{force:true});throw e;}
-  await handle.close();const filename=safeName(name);const record={id,name:filename,size,mime:fileType(filename,head),owner,createdAt:new Date().toISOString()};records[id]=record;inFlightBytes=Math.max(0,inFlightBytes-size);
+  const id=randomUUID(),file=path.join(directory,id),handle=await fs.promises.open(file,'wx',0o600);let size=0,head=Buffer.alloc(0),closed=false;
+  try{for await(const chunk of iterable){const b=Buffer.from(chunk);if(size+b.length>MAX_FILE)throw Error('O limite por arquivo é 100 MB.');if(storedBytes()+inFlightBytes+b.length>maxStorage)throw Error('O armazenamento de anexos atingiu 2 GB.');size+=b.length;inFlightBytes+=b.length;if(head.length<4096)head=Buffer.concat([head,b.subarray(0,4096-head.length)]);let offset=0;while(offset<b.length){const {bytesWritten}=await handle.write(b,offset,b.length-offset);if(!bytesWritten)throw Error('Falha ao gravar arquivo.');offset+=bytesWritten;}}if(!size)throw Error('Arquivo vazio.');await handle.close();closed=true;}
+  catch(e){inFlightBytes=Math.max(0,inFlightBytes-size);if(!closed)await handle.close().catch(()=>{});fs.rmSync(file,{force:true});throw e;}
+  const filename=safeName(name);const record={id,name:filename,size,mime:fileType(filename,head),owner,createdAt:new Date().toISOString()};records[id]=record;inFlightBytes=Math.max(0,inFlightBytes-size);
   try{persist();}catch(e){delete records[id];fs.rmSync(file,{force:true});throw e;}
   return publicFile(record);
  }
@@ -42,6 +42,7 @@ export function createAttachmentStore({directory,records,persist,frameOrigins=[]
   if(!Array.isArray(ids))throw Error('Lista de anexos inválida.');
   if(typeof cwd!=='string'||!cwd.trim())throw Error('Workspace inválido.');
   const dir=path.resolve(cwd,'anexos');fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  if(!fs.lstatSync(dir).isDirectory()||fs.realpathSync(dir)!==path.join(fs.realpathSync(cwd),'anexos'))throw Error('Diretório de anexos inválido no workspace.');
   return ids.map(id=>{
    const f=get(id,owner),src=path.join(directory,id),destName=id+'-'+safeName(f.name),dest=path.resolve(dir,destName);
    if(path.dirname(dest)!==dir)throw Error('Nome de anexo inválido.');
