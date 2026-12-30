@@ -181,3 +181,37 @@ test('redaction covers long JWTs, long Bearer tokens, and long quoted secrets wi
  const r3=redactSensitiveText(longQuoted);
  assert.equal(r3.text,'client_secret="[SECRET_REDACTED]"');
 });
+
+test('redaction covers >4096 and >8192 char secrets and trailing lone backslash in quoted values',()=>{
+ const hugeBearer='Authorization: Bearer '+'b'.repeat(10000);
+ const rBearer=redactSensitiveText(hugeBearer);
+ assert.equal(rBearer.text,'Authorization: Bearer [TOKEN_REDACTED]');
+
+ const hugeJwt='eyJ'+'a'.repeat(5000)+'.eyJ'+'b'.repeat(5000)+'.'+'c'.repeat(5000);
+ const rJwt=redactSensitiveText(hugeJwt);
+ assert.equal(rJwt.text,'[JWT_REDACTED]');
+
+ const hugeApiKey='sk-'+'k'.repeat(6000);
+ const rApi=redactSensitiveText(hugeApiKey);
+ assert.equal(rApi.text,'[SECRET_REDACTED]');
+
+ const hugeQuery='https://example.test/cb?token='+'q'.repeat(6000);
+ const rQuery=redactSensitiveText(hugeQuery);
+ assert.equal(rQuery.text,'https://example.test/cb?token=[SECRET_REDACTED]');
+
+ const hugeKv='password='+'p'.repeat(6000);
+ const rKv=redactSensitiveText(hugeKv);
+ assert.equal(rKv.text,'password=[SECRET_REDACTED]');
+
+ const hugeQuoted='client_secret="'+'s'.repeat(6000)+'"';
+ const rQuoted=redactSensitiveText(hugeQuoted);
+ assert.equal(rQuoted.text,'client_secret="[SECRET_REDACTED]"');
+
+ const trailingBackslashEof='password="fictitious_secret_value\\';
+ const rEof=redactSensitiveText(trailingBackslashEof);
+ assert.equal(rEof.text,'password="[SECRET_REDACTED]');
+
+ const trailingBackslashNl='password="fictitious_secret_value\\\nnext=ok';
+ const rNl=redactSensitiveText(trailingBackslashNl);
+ assert.equal(rNl.text,'password="[SECRET_REDACTED]\nnext=ok');
+});
