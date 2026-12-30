@@ -211,3 +211,23 @@ button.danger{color:var(--danger,#b94141);border:1px solid currentColor;backgrou
 .org-dialog-form input,.org-dialog-form select{width:100%;box-sizing:border-box;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg)}
 .org-dialog-actions{display:flex;justify-content:flex-end;gap:8px}
 @media(hover:none){.conv-actions{opacity:1}}
+.prompt-library-view{display:grid;gap:14px;min-width:0}
+.prompt-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.prompt-toolbar input[type=search]{flex:1 1 200px;min-width:0;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface);color:var(--fg)}
+.prompt-filter-toggle.active{border-color:var(--accent,currentColor);font-weight:600}
+.prompt-top-actions{display:flex;gap:8px;flex-wrap:wrap}
+.prompt-list{display:grid;gap:10px;max-height:52vh;overflow:auto;padding-right:2px}
+.prompt-card{display:grid;gap:8px}
+.prompt-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.prompt-card-title{display:grid;gap:6px;min-width:0}
+.prompt-card-title h3{margin:0;overflow-wrap:anywhere}
+.prompt-meta{display:flex;gap:6px;flex-wrap:wrap}
+.prompt-tag{opacity:.85}
+.prompt-snippet{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
+.prompt-fav-btn.active svg{fill:currentColor}
+.prompt-editor-form,.prompt-variables-form{display:grid;gap:10px}
+.prompt-editor-form input:not([type=checkbox]),.prompt-editor-form textarea,.prompt-variables-form input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface);color:var(--fg)}
+.prompt-checkbox-row{display:flex;align-items:center;gap:8px;cursor:pointer}
+.prompt-preview{margin:0;max-height:32vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+.prompt-warning,.prompt-error{margin:0;padding:10px 12px;border-radius:10px;color:var(--danger,#b94141);border:1px solid currentColor;font-size:.92rem}
+.prompt-var-summary{margin:0;font-size:.9rem}
