@@ -352,3 +352,119 @@ test('redacts long secret values (>256 chars) completely and handles long key pr
     `{"${longPrefix.toLowerCase()}": "[REDACTED]"}`
   );
 });
+
+test('redacts URL passwords with literal ? or # across preview and all export formats without over-redacting normal URLs', () => {
+  const sampleLines = [
+    'postgres://demo:pass?word1@db.example.invalid/app',
+    'postgres://demo:pass#word2@db.example.invalid/app',
+    'postgres://demo:p?a#s@word3@db.example.invalid:5432/app',
+    'postgres://demo:1234?numpass4@db.example.invalid/app',
+    'postgres://demo:1234#numpass5@db.example.invalid/app',
+    'postgres://us[er:bracketpass10@db.example.invalid/app',
+    'postgresql+psycopg2://app:psycopgpass11@db.example.invalid/app',
+    'postgresql+asyncpg://:asyncpgpass12@db.example.invalid/app',
+    'redis://:emptyuser?pass#6@cache.example.invalid:6379/0',
+    'redis://:2024#numempty7@cache.example.invalid:6379/0',
+    'redis://:s3cretpass8@cache.example.invalid:6379/0',
+    'https://demo:web?pass#9@api.example.invalid/v1',
+    'http://localhost:3000?email=alice@example.invalid',
+    'http://localhost:3000#contact=bob@example.invalid',
+    'http://[::1]:3000?email=ipv6@example.invalid',
+    'ws://localhost:3000?email=ws@example.invalid',
+    'https://example.invalid:8443/path?email=carol@example.invalid#top',
+    'https://example.invalid?email=dave@example.invalid',
+  ];
+
+  const text = sampleLines.join('\n');
+  const counter = { count: 0 };
+  const redacted = redactSecretsInText(text, counter);
+  assert.equal(counter.count, 12);
+  for (const leak of [
+    'pass?word1',
+    'pass#word2',
+    'p?a#s@word3',
+    '1234?numpass4',
+    '1234#numpass5',
+    'bracketpass10',
+    'psycopgpass11',
+    'asyncpgpass12',
+    'emptyuser?pass#6',
+    '2024#numempty7',
+    's3cretpass8',
+    'web?pass#9',
+  ]) {
+    assert.ok(!redacted.includes(leak), `Expected ${leak} to be redacted`);
+  }
+  const redactedLines = redacted.split('\n');
+  assert.deepEqual(redactedLines, [
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgres://[REDACTED]@db.example.invalid:5432/app',
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgresql+psycopg2://[REDACTED]@db.example.invalid/app',
+    'postgresql+asyncpg://[REDACTED]@db.example.invalid/app',
+    'redis://[REDACTED]@cache.example.invalid:6379/0',
+    'redis://[REDACTED]@cache.example.invalid:6379/0',
+    'redis://[REDACTED]@cache.example.invalid:6379/0',
+    'https://[REDACTED]@api.example.invalid/v1',
+    'http://localhost:3000?email=alice@example.invalid',
+    'http://localhost:3000#contact=bob@example.invalid',
+    'http://[::1]:3000?email=ipv6@example.invalid',
+    'ws://localhost:3000?email=ws@example.invalid',
+    'https://example.invalid:8443/path?email=carol@example.invalid#top',
+    'https://example.invalid?email=dave@example.invalid',
+  ]);
+
+  const state = {
+    messages: [
+      {
+        id: 'm1',
+        conversationId: 'general',
+        agentId: 'general',
+        role: 'user',
+        text,
+        createdAt: '2026-12-30T17:00:00.000Z',
+      },
+    ],
+    channels: [],
+    messageThreads: [],
+    jobs: [],
+    exchanges: [],
+  };
+  const agents = [{ id: 'general', name: 'Helper' }];
+
+  for (const format of ['markdown', 'json', 'html']) {
+    const exported = buildConversationExport({
+      state,
+      agents,
+      conversationIds: ['general'],
+      format,
+      redactSecrets: true,
+    });
+    assert.equal(exported.stats.redactionsCount, 12, `Expected exact 12 redactions in ${format}`);
+    for (const leak of [
+      'pass?word1',
+      'pass#word2',
+      'p?a#s@word3',
+      '1234?numpass4',
+      '1234#numpass5',
+      'bracketpass10',
+      'psycopgpass11',
+      'asyncpgpass12',
+      'emptyuser?pass#6',
+      '2024#numempty7',
+      's3cretpass8',
+      'web?pass#9',
+    ]) {
+      assert.ok(!exported.content.includes(leak), `Expected ${leak} to be redacted in ${format}`);
+    }
+    assert.ok(exported.content.includes('alice@example.invalid'), `Expected query email preserved in ${format}`);
+    assert.ok(exported.content.includes('bob@example.invalid'), `Expected fragment email preserved in ${format}`);
+    assert.ok(exported.content.includes('ipv6@example.invalid'), `Expected IPv6 query email preserved in ${format}`);
+    assert.ok(exported.content.includes('ws@example.invalid'), `Expected ws query email preserved in ${format}`);
+    assert.ok(exported.content.includes('carol@example.invalid'), `Expected path+query email preserved in ${format}`);
+    assert.ok(exported.content.includes('dave@example.invalid'), `Expected host+query email preserved in ${format}`);
+  }
+});
