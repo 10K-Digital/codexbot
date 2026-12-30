@@ -24,7 +24,7 @@ test('live voice bounds transcript length and ignores events while closing',asyn
  release();await stopping;
 });
 
-test('live voice stops session when error arrives immediately after sdp resolution',async()=>{
+test('live voice rejects start and stops session when error arrives immediately after sdp resolution',async()=>{
  let live;const ended=[];
  live=createLiveVoice({
   rpc:async(method)=>{if(method==='thread/realtime/start')queueMicrotask(()=>{live.event({method:'thread/realtime/sdp',params:{threadId:'thread',sdp:'v=0 answer'}});live.event({method:'thread/realtime/error',params:{threadId:'thread'}});});},
@@ -32,8 +32,7 @@ test('live voice stops session when error arrives immediately after sdp resoluti
   finish:async(job,reason)=>ended.push(reason),
   transcript:()=>{}
  });
- await live.start({agentId:'gm',sdp:'v=0 offer'});
- await new Promise(r=>setImmediate(r));
+ await assert.rejects(live.start({agentId:'gm',sdp:'v=0 offer'}),/interrompida/);
  assert.deepEqual(ended,['error']);
 });
 

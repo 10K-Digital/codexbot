@@ -100,3 +100,40 @@ test('voice recorder stops immediately and skips upload when live recording exce
  assert.equal(tracksStopped,1);
  h.dialog.close();
 });
+
+test('voice dialog ignores duplicate clicks during getUserMedia and clears stale preview on new recording',async()=>{
+ let gumCalls=0,resolveGum,tracksStopped=0,recorderInstance=null;
+ class FakeRecorder{
+  static isTypeSupported(){return true;}
+  constructor(stream,opts){this.stream=stream;this.mimeType=opts?.mimeType||'audio/webm';this.state='inactive';recorderInstance=this;}
+  start(){this.state='recording';}
+  stop(){this.state='inactive';this.onstop?.();}
+ }
+ const h=loadVoice({
+  getUserMedia:()=>{gumCalls++;return new Promise(r=>resolveGum=r);},
+  MediaRecorder:FakeRecorder
+ });
+ h.context.setupVoice({
+  api:async()=>({available:true}),
+  upload:async()=>({text:'Primeira transcrição'}),
+  el:h.mkEl,button:h.button,openDialog:()=>{},toast:()=>{},target:()=>'gm',accept:()=>{}
+ });
+ const launch=h.buttons[1];
+ await launch.click();
+ const recordBtn=h.buttons[2];
+ const useBtn=h.buttons[3];
+ recordBtn.click();
+ assert.equal(gumCalls,1);
+ resolveGum({getTracks:()=>[{stop(){tracksStopped++;}}]});
+ await new Promise(r=>setTimeout(r,5));
+ recorderInstance.ondataavailable({data:new Blob([new Uint8Array(8)])});
+ recorderInstance.stop();
+ await new Promise(r=>setTimeout(r,5));
+ assert.equal(useBtn.hidden,false);
+ recordBtn.click();
+ assert.equal(useBtn.hidden,true);
+ h.dialog.close();
+ resolveGum({getTracks:()=>[{stop(){tracksStopped++;}}]});
+ await new Promise(r=>setTimeout(r,5));
+ assert.equal(tracksStopped,2);
+});

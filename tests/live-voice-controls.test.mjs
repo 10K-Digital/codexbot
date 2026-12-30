@@ -24,8 +24,9 @@ test('live button toggles off during microphone permission and releases a late s
  assert.equal(stopped,1);assert.equal(removed,1);assert.deepEqual(requests,[]);
 });
 
-test('closing during setRemoteDescription prevents timer leaks and stops remote tracks',async()=>{
- let resolveRemote,intervals=0,timeouts=0,localStopped=0,remoteStopped=0,pcClosed=0,lastPc;
+test('closing during setRemoteDescription prevents timer leaks, uses keepalive stop, and suppresses late error toast',async()=>{
+ let rejectRemote,intervals=0,timeouts=0,localStopped=0,remoteStopped=0,pcClosed=0,lastPc;
+ const apiCalls=[],toasts=[];
  const node=()=>({append(){},after(){},remove(){},play(){return Promise.resolve();},pause(){},close(){},setAttribute(){},srcObject:null});
  const context=vm.createContext({
   t:x=>x,document:{querySelector:()=>({...node(),textContent:'Misc'}),addEventListener(){},removeEventListener(){}},
@@ -37,7 +38,7 @@ test('closing during setRemoteDescription prevents timer leaks and stops remote 
    createDataChannel(){}
    async createOffer(){return {type:'offer',sdp:'v=0 offer'};}
    async setLocalDescription(d){this.localDescription=d;}
-   setRemoteDescription(){return new Promise(r=>resolveRemote=r);}
+   setRemoteDescription(){return new Promise((_,rej)=>rejectRemote=rej);}
    close(){pcClosed++;}
   },
   clearInterval,clearTimeout,
@@ -45,14 +46,16 @@ test('closing during setRemoteDescription prevents timer leaks and stops remote 
   setTimeout:()=>{timeouts++;return 1;}
  });
  vm.runInContext(fs.readFileSync(new URL('../dist/live-voice.js',import.meta.url),'utf8').replace(/^import .*;\n/,'').replace('export function','function')+'\nglobalThis.control=liveVoiceControl;',context);
- const toggle=context.control({api:async(path)=>path==='voice/live/start'?{sessionId:'s1',sdp:'v=0 answer'}:{ok:true},el:node,button:node,toast:()=>{}});
+ const toggle=context.control({api:async(...args)=>{apiCalls.push(args);return args[0]==='voice/live/start'?{sessionId:'s1',sdp:'v=0 answer'}:{ok:true};},el:node,button:node,toast:m=>toasts.push(m)});
  const pending=toggle('misc');
- while(!resolveRemote)await new Promise(r=>setTimeout(r,1));
+ while(!rejectRemote)await new Promise(r=>setTimeout(r,1));
  lastPc.ontrack({streams:[{getTracks:()=>[{stop(){remoteStopped++;}}]}]});
  await toggle('misc');
- resolveRemote();
+ rejectRemote(Error('closed pc'));
  await pending;
  assert.equal(intervals,0);assert.equal(timeouts,0);
  assert.equal(localStopped,1);assert.equal(remoteStopped,1);assert.equal(pcClosed,1);
  assert.equal(lastPc.ontrack,null);assert.equal(lastPc.onconnectionstatechange,null);
+ assert.equal(apiCalls[1][0],'voice/live/stop');assert.equal(apiCalls[1][1].sessionId,'s1');assert.equal(apiCalls[1][2].keepalive,true);
+ assert.deepEqual(toasts,[]);
 });
