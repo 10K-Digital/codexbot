@@ -172,6 +172,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
  }
 
  function reconcileView(organization){
+  if(!getState()?.conversationOrganization)return;
   if(view==='folder'&&folderId&&folderId!==UNFILED_FOLDER_ID){
    if(!organization.folders.some(f=>f.id===folderId)){
     view='all';

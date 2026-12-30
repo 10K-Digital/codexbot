@@ -18,13 +18,15 @@ const SECRET_PATTERNS = [
   /(?<![A-Za-z0-9_-])(AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])((?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
-  /([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s:@/]{1,128}):([^\s@/]+)@/gi,
+  /([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s:@/]{1,128}):([^\s/]+)@/gi,
   /(#device=)([a-f0-9]{32,})/gi,
   /(equipe_files=)([^;\s]+)/gi,
-  // JSON / quoted key-value pairs with quoted values (may contain spaces)
-  /(?<![A-Za-z0-9_.-])((?:"|')?(?=[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token))[A-Za-z0-9_.-]+(?:"|')?)(\s*[:=]\s*)(["'])(?!\[REDACTED\])([^"'\r\n]{4,})\3/gi,
-  // Unquoted key-value pairs (e.g. .env lines like GITHUB_TOKEN=abc123)
-  /(?<![A-Za-z0-9_.-])((?=[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token))[A-Za-z0-9_.-]+)(\s*[:=]\s*)(?!\[REDACTED\])([^\s"',;}\])]{6,})/gi,
+  // JSON / quoted key-value pairs with double-quoted values (handles escaped quotes in linear time)
+  /(?<![A-Za-z0-9_.-])((?:"|')?(?=[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token))[A-Za-z0-9_.-]+(?:"|')?)(\s*[:=]\s*)(")(?!\[REDACTED\])((?:\\.|[^"\\\r\n]){4,})"/gi,
+  // Quoted key-value pairs with single-quoted values
+  /(?<![A-Za-z0-9_.-])((?:"|')?(?=[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token))[A-Za-z0-9_.-]+(?:"|')?)(\s*[:=]\s*)(')(?!\[REDACTED\])((?:\\.|[^'\\\r\n]){4,})'/gi,
+  // Unquoted key-value pairs (e.g. .env lines like GITHUB_TOKEN=abc123 or DB_PASSWORD=p4ss,w0rd)
+  /(?<![A-Za-z0-9_.-])((?=[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token))[A-Za-z0-9_.-]+)(\s*[:=]\s*)(?!\[REDACTED\])([^\s"'}\])]{6,})/gi,
 ];
 
 const SENSITIVE_PATH_PATTERNS = [
@@ -153,7 +155,7 @@ function summarizeCardBlock(block, ctx) {
   }
   if (type === 'table' && Array.isArray(block.rows)) {
     const columns = Array.isArray(block.columns) ? block.columns.map((c) => sanitizeText(c, ctx)) : [];
-    const rows = block.rows.slice(0, 50).map((row) =>
+    const rows = block.rows.slice(0, 200).map((row) =>
       Array.isArray(row) ? row.map((cell) => sanitizeText(cell, ctx)) : [sanitizeText(row, ctx)]
     );
     return { type, columns, rows };
@@ -213,8 +215,21 @@ function cardBlockToLine(block) {
     const body = (block.rows || []).map((r) => r.join(' | ')).join('; ');
     return [head, body].filter(Boolean).join(' — ');
   }
+  if (block.type === 'chart' && Array.isArray(block.points)) {
+    const pts = block.points
+      .map((p) => (p && typeof p === 'object' ? `${p.label ?? ''}: ${p.value ?? ''}` : String(p ?? '')))
+      .filter(Boolean)
+      .join(', ');
+    return [block.label || block.title || 'Chart', pts].filter(Boolean).join(' — ');
+  }
   if (block.label) return block.label;
   return JSON.stringify(block);
+}
+
+function formatCardResponseValues(values) {
+  if (!values || typeof values !== 'object') return '';
+  const entries = Object.entries(values).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')}`);
+  return entries.join(', ');
 }
 
 function renderMarkdown(payload) {
@@ -258,6 +273,8 @@ function renderMarkdown(payload) {
         }
         if (msg.card.response) {
           lines.push(`- Response action: ${msg.card.response.actionId || 'submitted'}`);
+          const vals = formatCardResponseValues(msg.card.response.values);
+          if (vals) lines.push(`- Response values: ${vals}`);
         }
         lines.push('');
       }
@@ -292,10 +309,13 @@ function renderHtml(payload) {
           const cardBlocksHtml = msg.card?.blocks?.length
             ? `<ul>${msg.card.blocks.map((b) => `<li>${escapeHtml(cardBlockToLine(b))}</li>`).join('')}</ul>`
             : '';
+          const responseVals = msg.card?.response?.values ? formatCardResponseValues(msg.card.response.values) : '';
           const card = msg.card
             ? `<div class="meta-block"><strong>Card:</strong> ${escapeHtml(msg.card.title || 'Card')}${cardBlocksHtml}${
-                msg.card.response?.actionId
-                  ? `<p class="muted">Response: ${escapeHtml(msg.card.response.actionId)}</p>`
+                msg.card.response
+                  ? `<p class="muted">Response: ${escapeHtml(msg.card.response.actionId || 'submitted')}${
+                      responseVals ? ` (${escapeHtml(responseVals)})` : ''
+                    }</p>`
                   : ''
               }</div>`
             : '';

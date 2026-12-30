@@ -174,7 +174,9 @@ test('integrated flow: organize conversations, insert prompt without auto-send, 
 
     const orgBackend = createConversationOrganization({
       state,
-      getAgents: () => state.agents,
+      hasConversation: (id) =>
+        state.agents.some((a) => a.id === id) ||
+        state.channels.some((c) => `channel:${c.id}` === id),
       persist: () => {},
     });
 
@@ -485,5 +487,113 @@ test('HTTP integration: auth isolation and combined organization + export endpoi
   ]) {
     const res = await fetch(`${base}${asset}`);
     assert.equal(res.status, 200, `expected 200 for ${asset}`);
+  }
+});
+
+test('review regressions: secret redaction edge cases, full card export, and saved folder filter before refresh', () => {
+  const prevDoc = globalThis.document;
+  const prevCss = globalThis.CSS;
+  globalThis.document = { activeElement: null };
+  globalThis.CSS = { escape: (s) => String(s) };
+
+  try {
+    // M1: URL with @ in password, JSON escaped quotes, unquoted ; and ,
+    const rows = Array.from({ length: 75 }, (_, i) => [`Row ${i + 1}`, String(i + 1)]);
+    const state = {
+      agents: [{ id: 'a1', name: 'Alpha' }],
+      channels: [],
+      messageThreads: [],
+      jobs: [],
+      messages: [
+        {
+          id: 'm1',
+          agentId: 'a1',
+          conversationId: 'a1',
+          role: 'user',
+          text: [
+            'postgres://user:p@ss@host/db',
+            '{"password":"p@ss\\"word123456"}',
+            'password=abc;defghijkl',
+            'DB_PASSWORD=p4ss,w0rd-long-value',
+          ].join('\n'),
+          createdAt: '2026-12-30T10:00:00.000Z',
+        },
+        {
+          id: 'm2',
+          agentId: 'a1',
+          conversationId: 'a1',
+          role: 'assistant',
+          text: 'Summary card',
+          card: {
+            id: 'c1',
+            title: 'Metrics',
+            blocks: [
+              { type: 'table', columns: ['Name', 'Val'], rows },
+              { type: 'chart', label: 'Trend', points: [{ label: 'Jan', value: 10 }, { label: 'Feb', value: 25 }] },
+            ],
+            response: { actionId: 'approve', values: { env: 'staging', confirm: true } },
+          },
+          createdAt: '2026-12-30T10:01:00.000Z',
+        },
+      ],
+    };
+
+    const md = buildConversationExport({
+      state,
+      agents: state.agents,
+      conversationIds: ['a1'],
+      format: 'markdown',
+      redactSecrets: true,
+    });
+    assert.doesNotMatch(md.content, /p@ss/);
+    assert.doesNotMatch(md.content, /word123456/);
+    assert.doesNotMatch(md.content, /defghijkl/);
+    assert.doesNotMatch(md.content, /w0rd-long-value/);
+    assert.match(md.content, /postgres:\/\/\[REDACTED\]@host\/db/);
+    // M2: >50 table rows, chart points, and form response values preserved
+    assert.match(md.content, /Row 75 \| 75/);
+    assert.match(md.content, /Trend — Jan: 10, Feb: 25/);
+    assert.match(md.content, /env=staging/);
+
+    const html = buildConversationExport({
+      state,
+      agents: state.agents,
+      conversationIds: ['a1'],
+      format: 'html',
+      redactSecrets: true,
+    });
+    assert.match(html.content, /Trend — Jan: 10, Feb: 25/);
+    assert.match(html.content, /env=staging/);
+
+    // M3: Saved folder view must not be wiped before server state loads
+    const { el, button, icon, t } = createFakeDom();
+    const mem = new Map([['codexbot-conversation-org-view', JSON.stringify({ view: 'folder', folderId: 'f-saved' })]]);
+    const storage = {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+    };
+    const loadingState = { agents: [], channels: [], messageThreads: [], conversationOrganization: undefined };
+    const orgUI = setupConversationOrganization({
+      api: async () => ({}),
+      el,
+      button,
+      icon,
+      t,
+      toast: () => {},
+      openDialog: () => {},
+      closeDialog: () => {},
+      refresh: async () => {},
+      getState: () => loadingState,
+      onStateChange: () => {},
+      storage,
+    });
+    const container = el('div');
+    orgUI.renderControls(container, [], normalizeClientOrganization(undefined), []);
+    assert.deepEqual(orgUI.getViewState().view, 'folder');
+    assert.deepEqual(orgUI.getViewState().folderId, 'f-saved');
+    assert.equal(JSON.parse(mem.get('codexbot-conversation-org-view')).folderId, 'f-saved');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.CSS = prevCss;
   }
 });
