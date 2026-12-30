@@ -94,7 +94,7 @@ function makeA2AFixture(limits = {}) {
 }
 
 test('a2a: rejects malformed params, parts, configuration and pageToken cleanly', async () => {
-  const { callRpc } = makeA2AFixture();
+  const { callRpc } = makeA2AFixture({ maxWaitMs: 25, waitPollMs: 5 });
 
   const badParams = await callRpc({ jsonrpc: '2.0', id: 1, method: 'ListTasks', params: ['not-an-object'] });
   assert.equal(badParams.json.error.code, -32602);
@@ -135,6 +135,27 @@ test('a2a: rejects malformed params, parts, configuration and pageToken cleanly'
     params: { id: 12345 }
   });
   assert.equal(badId.json.error.code, -32602);
+
+  // Optional null / empty fields remain accepted for client compatibility (M1)
+  const okNullFields = await callRpc({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'SendMessage',
+    params: {
+      message: { messageId: 'm-opt', role: 'ROLE_USER', taskId: '', contextId: null, parts: [{ text: 'ok' }] },
+      configuration: null
+    }
+  });
+  assert.equal(okNullFields.json.error, undefined);
+  assert.equal(okNullFields.json.result.task.status.state, 'TASK_STATE_SUBMITTED');
+
+  const okListNulls = await callRpc({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'ListTasks',
+    params: { contextId: null, status: null, pageToken: null, statusTimestampAfter: null }
+  });
+  assert.equal(okListNulls.json.error, undefined);
 });
 
 test('a2a: validates input-required reply parts and length limit', async () => {
@@ -183,8 +204,10 @@ test('a2a: wait respects maxWaitMs timeout and immediate client disconnect', asy
   assert.equal(res.json.result.task.status.state, 'TASK_STATE_SUBMITTED');
   assert.ok(elapsed < 500, `expected bounded wait, got ${elapsed}ms`);
 
+  const { callRpc: callRpcLong } = makeA2AFixture({ maxWaitMs: 5000, waitPollMs: 100 });
   const resClose = createMockRes();
-  const p = callRpc(
+  const tClose = Date.now();
+  const p = callRpcLong(
     {
       jsonrpc: '2.0',
       id: 2,
@@ -195,7 +218,8 @@ test('a2a: wait respects maxWaitMs timeout and immediate client disconnect', asy
   );
   setTimeout(() => resClose.close(), 15);
   await p;
-  assert.equal(resClose.destroyed, true);
+  const closeElapsed = Date.now() - tClose;
+  assert.ok(closeElapsed < 250, `expected immediate disconnect wakeup, got ${closeElapsed}ms`);
 });
 
 test('a2a: stream enforces concurrency limits and cleans up on close/timeout', async () => {
@@ -221,6 +245,17 @@ test('a2a: stream enforces concurrency limits and cleans up on close/timeout', a
   const res2 = await callRpc({ jsonrpc: '2.0', id: 2, method: 'SubscribeToTask', params: { id: 'job-stream' } });
   assert.equal(res2.json.error.code, -32006);
 
+  // SendStreamingMessage checks stream capacity BEFORE enqueueing work (L2)
+  const jobsBefore = state.jobs.length;
+  const resSendStream = await callRpc({
+    jsonrpc: '2.0',
+    id: 20,
+    method: 'SendStreamingMessage',
+    params: { message: { messageId: 'm-stream-over', role: 'ROLE_USER', parts: [{ text: 'oi' }] } }
+  });
+  assert.equal(resSendStream.json.error.code, -32006);
+  assert.equal(state.jobs.length, jobsBefore);
+
   res1.close();
   await p1;
 
@@ -230,7 +265,20 @@ test('a2a: stream enforces concurrency limits and cleans up on close/timeout', a
   assert.equal(res3.writableEnded, true);
 });
 
-test('a2a: prunes completed A2A tasks by count/TTL while preserving active and non-A2A jobs', async () => {
+test('a2a: retention is opt-in by default and prunes per-principal when enabled', async () => {
+  // Default (opt-in disabled): completed tasks are preserved
+  const defaultFx = makeA2AFixture();
+  defaultFx.state.jobs.push({
+    id: 'old-default',
+    agentId: 'gm',
+    status: 'completed',
+    createdAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    finishedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+    a2a: { principal: 'p1', contextId: 'c-old', messageId: 'm-old', fingerprint: 'f-old' }
+  });
+  assert.equal(defaultFx.a2a.pruneCompletedTasks(), 0);
+  assert.equal(defaultFx.state.jobs.length, 1);
+
   const { state, callRpc, getPersistCalls } = makeA2AFixture({
     maxCompletedTasks: 2,
     completedTaskTtlMs: 60_000
@@ -240,9 +288,11 @@ test('a2a: prunes completed A2A tasks by count/TTL while preserving active and n
   state.jobs.push({ id: 'owner-job', agentId: 'gm', status: 'completed', createdAt: new Date(now - 999_999).toISOString(), finishedAt: new Date(now - 999_999).toISOString() });
   // Active A2A job must never be pruned
   state.jobs.push({ id: 'active-a2a', agentId: 'gm', status: 'running', createdAt: new Date(now - 999_999).toISOString(), a2a: { principal: 'p1', contextId: 'c0', messageId: 'm0', fingerprint: 'f0' } });
+  // Another principal's completed job must not be evicted by p1's quota
+  state.jobs.push({ id: 'p2-done', agentId: 'gm', status: 'completed', createdAt: new Date(now - 5000).toISOString(), finishedAt: new Date(now - 5000).toISOString(), a2a: { principal: 'p2', contextId: 'cp2', messageId: 'mp2', fingerprint: 'fp2' } });
   // Expired A2A job
   state.jobs.push({ id: 'expired-a2a', agentId: 'gm', status: 'completed', createdAt: new Date(now - 120_000).toISOString(), finishedAt: new Date(now - 120_000).toISOString(), a2a: { principal: 'p1', contextId: 'c1', messageId: 'm1', fingerprint: 'f1' } });
-  // 3 recent completed A2A jobs (only 2 newest should remain)
+  // 3 recent completed A2A jobs for p1 (only 2 newest should remain)
   for (let i = 1; i <= 3; i++) {
     state.jobs.push({
       id: 'done-' + i,
@@ -266,6 +316,7 @@ test('a2a: prunes completed A2A tasks by count/TTL while preserving active and n
   const ids = new Set(state.jobs.map(j => j.id));
   assert.ok(ids.has('owner-job'));
   assert.ok(ids.has('active-a2a'));
+  assert.ok(ids.has('p2-done'));
   assert.ok(!ids.has('expired-a2a'));
   assert.ok(!ids.has('done-1'));
   assert.ok(ids.has('done-2'));
@@ -325,12 +376,11 @@ test('buzz-acp: enforces maxSessions, line limit, polling timeout and publish ti
   assert.equal(acp.sessions.has(s2.sessionId), true);
   assert.equal(acp.sessions.has(s3.sessionId), true);
 
-  // Polling timeout cancels task and releases busy flag
-  await assert.rejects(
-    () => acp.handle({ method: 'session/prompt', params: { sessionId: s3.sessionId, prompt: [{ type: 'text', text: 'oi' }] } }),
-    /Tempo limite/
-  );
-  assert.equal(cancelCalled, true);
+  // Polling timeout does NOT cancel legitimate running task, emits update with task ID and releases busy flag (H2)
+  const promptRes = await acp.handle({ method: 'session/prompt', params: { sessionId: s3.sessionId, prompt: [{ type: 'text', text: 'oi' }] } });
+  assert.equal(promptRes.stopReason, 'end_turn');
+  assert.equal(cancelCalled, false);
+  assert.match(outputs.at(-1).params.update.content.text, /t1/);
   assert.equal(acp.sessions.get(s3.sessionId).busy, false);
 
   // parseRoute still parses valid context blocks

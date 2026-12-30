@@ -3,11 +3,12 @@ import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} fro
 
 const DEFAULT_LIMITS={
  maxSessions:100,
- maxLineBytes:256*1024,
+ maxLineBytes:1024*1024,
  requestTimeoutMs:65000,
  pollIntervalMs:1000,
- maxPollMs:10*60*1000,
+ maxPollMs:30*60*1000,
  publishTimeoutMs:30000,
+ killGraceMs:2000,
  maxStderrBytes:8192
 };
 
@@ -59,22 +60,31 @@ export function createBuzzAcp({
   const args=['messages','send','--channel',destination.channel,...(destination.reply?['--reply-to',destination.reply]:[]),'--content','-'];
   await new Promise((resolve,reject)=>{
    const child=spawnImpl(cli,args,{env,stdio:['pipe','ignore','pipe']});
-   let error='',settled=false;
+   let error='',settled=false,killTimer=null;
    const finish=err=>{
     if(settled)return;
     settled=true;
     clearTimeout(timer);
+    if(killTimer)clearTimeout(killTimer);
     if(err)reject(err);else resolve();
    };
    const timer=setTimeout(()=>{
     try{child.kill('SIGTERM');}catch{}
+    killTimer=setTimeout(()=>{try{child.kill('SIGKILL');}catch{}},cfg.killGraceMs);
+    killTimer.unref?.();
     finish(Error('Tempo limite ao publicar a resposta no Buzz.'));
    },cfg.publishTimeoutMs);
+   child.stdin?.on?.('error',()=>{});
    child.stderr?.on('data',c=>{if(error.length<cfg.maxStderrBytes)error+=String(c).slice(0,cfg.maxStderrBytes-error.length);});
    child.on('error',err=>finish(err));
    child.on('exit',code=>finish(code===0?null:Error('Não foi possível publicar a resposta no Buzz.')));
    child.stdin?.end(text);
   });
+ }
+
+ function touchSession(sessionId,s){
+  sessions.delete(sessionId);
+  sessions.set(sessionId,s);
  }
 
  function evictIdleSessionIfNeeded(){
@@ -87,7 +97,7 @@ export function createBuzzAcp({
 
  async function handle(req){
   if(!isPlainObject(req)||typeof req.method!=='string')throw Error('Requisição ACP inválida.');
-  if(req.params!==undefined&&!isPlainObject(req.params))throw Error('Parâmetros ACP inválidos.');
+  if(req.params!==undefined&&req.params!==null&&!isPlainObject(req.params))throw Error('Parâmetros ACP inválidos.');
   const p=req.params||{};
   if(req.method==='initialize')return {protocolVersion:1,agentInfo:{name:'codexbot',title:'Equipe · ChatGPT no Mac',version:'2.0.0'},agentCapabilities:{loadSession:false,promptCapabilities:{image:false,embeddedContext:false}},authMethods:[]};
   if(req.method==='session/new'){
@@ -98,6 +108,7 @@ export function createBuzzAcp({
   }
   if(typeof p.sessionId!=='string'||!sessions.has(p.sessionId))throw Error('Sessão desconhecida.');
   const s=sessions.get(p.sessionId);
+  touchSession(p.sessionId,s);
   if(req.method==='session/cancel'){
    s.cancelled=true;
    if(s.taskId){
@@ -118,15 +129,21 @@ export function createBuzzAcp({
    if(!isPlainObject(task)||typeof task.id!=='string'||!isPlainObject(task.status))throw Error('Resposta de tarefa inválida do executor.');
    s.taskId=task.id;s.contextId=task.contextId;
    const deadline=Date.now()+cfg.maxPollMs;
+   let timedOut=false;
    while(['TASK_STATE_SUBMITTED','TASK_STATE_WORKING'].includes(task.status?.state)&&!s.cancelled){
     if(Date.now()>=deadline){
-     try{await call('CancelTask',{id:s.taskId});}catch{}
-     throw Error('Tempo limite aguardando resposta do executor.');
+     timedOut=true;
+     break;
     }
     await new Promise(r=>setTimeout(r,Math.min(cfg.pollIntervalMs,Math.max(1,deadline-Date.now()))));
     if(s.cancelled)break;
     task=await call('GetTask',{id:s.taskId});
     if(!isPlainObject(task)||!isPlainObject(task.status))throw Error('Estado de tarefa inválido do executor.');
+   }
+   if(timedOut){
+    const pendingMsg=`A tarefa ${s.taskId} continua em execução no executor.`;
+    output({jsonrpc:'2.0',method:'session/update',params:{sessionId:p.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:pendingMsg}}}});
+    return {stopReason:'end_turn'};
    }
    const answer=task.artifacts?.flatMap(a=>Array.isArray(a?.parts)?a.parts.map(pt=>pt?.text||''):[]).join('\n\n')||task.status?.message?.parts?.map(pt=>pt?.text||'').join('\n')||'Tarefa encerrada.';
    output({jsonrpc:'2.0',method:'session/update',params:{sessionId:p.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:answer}}}});
@@ -153,7 +170,10 @@ export function createBuzzAcp({
  return {handle,handleLine,sessions,parseRoute};
 }
 
-const isMain=process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url);
+let isMain=false;
+try{
+ isMain=Boolean(process.argv[1])&&fs.realpathSync(process.argv[1])===fs.realpathSync(fileURLToPath(import.meta.url));
+}catch{isMain=false;}
 if(isMain){
  const acp=createBuzzAcp({agentId:process.argv[2]||'general-manager'});
  readline.createInterface({input:process.stdin}).on('line',line=>{void acp.handleLine(line);});
