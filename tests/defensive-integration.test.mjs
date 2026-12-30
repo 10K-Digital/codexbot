@@ -205,12 +205,24 @@ test('empty states, legacy data, bounded log, and atomic write cleanup work toge
    ['Authorization: token mysecret123','mysecret123'],
    ['Cookie: session=abc987xyz','abc987xyz'],
    ['https://tokenonlyvalue123@example.com/path','tokenonlyvalue123'],
+   ['{"Authorization":"token mysecret123","cookie":"session=abc987"}','mysecret123'],
+   ['AWS_SECRET_ACCESS_KEY=awssec999 SECRET_KEY=sk999 PASSWORD_HASH=ph999','awssec999'],
+   ['{"password":"ab\\"cdef secretpart"}','secretpart'],
+   ['password="unterminated secret here','secret here'],
+   ['Authorization: Digest username="a", response="digest999"','digest999'],
+   ['https://user:p@ss@example.com/path','p@ss'],
    ['-----BEGIN '+'PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0','MIIEvQIBADANBgkqhkiG9w0']
   ];
   for(const [input,secret] of samples){
    const out=redactSecrets(input);
    assert.ok(!out.includes(secret),`Expected secret redacted in: ${input} -> ${out}`);
   }
+  // URL query emails are preserved (not mistaken for userinfo)
+  assert.equal(redactSecrets('https://a.com?email=x@y.com'),'https://a.com?email=x@y.com');
+  // Linear time on long word-character runs (no quadratic backtracking)
+  const t0=Date.now();
+  redactSecrets('a'.repeat(60000));
+  assert.ok(Date.now()-t0<200,'redactSecrets should not backtrack quadratically');
 
   // Legacy unredacted task-failures.json entries are redacted on load
   const legacyFailRoot=path.join(tmp,'legacy-failures');
