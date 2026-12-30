@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
-import {ensureInstallation,writeFrontendConfiguration,readConfiguration,writeFileAtomic,MAX_CONFIG_BYTES} from '../configuration.mjs';
+import {ensureInstallation,writeFrontendConfiguration,readConfiguration,writeConfigurationFile,readConfigurationFile,writeFileAtomic,MAX_CONFIG_BYTES} from '../configuration.mjs';
 test('fresh setup creates only generic GM and preserves existing private data on rerun',()=>{const root=fs.mkdtempSync(path.join(os.tmpdir(),'codexbot-setup-'));try{ensureInstallation(root);const file=path.join(root,'.private/catalog.json'),catalog=JSON.parse(fs.readFileSync(file));assert.deepEqual(catalog.agents.map(a=>a.id),['general-manager']);assert.deepEqual(catalog.skills,[]);assert.deepEqual(catalog.routines,[]);catalog.agents.push({id:'custom',name:'Custom'});fs.writeFileSync(file,JSON.stringify(catalog));fs.writeFileSync(path.join(root,'.runtime/state.json'),'private history');fs.mkdirSync(path.join(root,'.runtime/browser-profile'));fs.writeFileSync(path.join(root,'.runtime/browser-profile/cookie-fixture'),'session');const before=fs.readFileSync(file);ensureInstallation(root);assert.deepEqual(fs.readFileSync(file),before);assert.equal(fs.readFileSync(path.join(root,'.runtime/state.json'),'utf8'),'private history');assert.equal(fs.readFileSync(path.join(root,'.runtime/browser-profile/cookie-fixture'),'utf8'),'session');}finally{fs.rmSync(root,{recursive:true,force:true});}});
 test('frontend config allowlists public settings and validates origins',()=>{const root=fs.mkdtempSync(path.join(os.tmpdir(),'codexbot-config-'));try{ensureInstallation(root);const file=path.join(root,'.private/config.json');fs.writeFileSync(file,JSON.stringify({remoteOrigin:'https://mac.example.com',displayName:'Owner',token:'never-export',agents:['private']}));writeFrontendConfiguration(root);const output=fs.readFileSync(path.join(root,'dist/config.js'),'utf8');assert(output.includes('mac.example.com'));assert(!output.includes('never-export'));assert(!output.includes('agents'));fs.writeFileSync(file,JSON.stringify({siteOrigin:'https://example.com/path'}));assert.throws(()=>readConfiguration(root));}finally{fs.rmSync(root,{recursive:true,force:true});}});
 
@@ -111,9 +111,20 @@ test('writeFileAtomic and writeFrontendConfiguration write atomically with 0600 
   // Direct invalid config passed to writeFrontendConfiguration is rejected
   assert.throws(()=>writeFrontendConfiguration(root,{remoteOrigin:'http://bad.example.com'}),/remoteOrigin must be an HTTPS origin/);
 
-  // Failed atomic write leaves no temp files behind
-  const missingTarget=path.join(root,'nonexistent-dir','file.json');
-  assert.throws(()=>writeFileAtomic(missingTarget,'{}'));
+  // Failed atomic rename (target is a directory) cleans up the created temp file
+  const dirTarget=path.join(root,'dir-target');
+  fs.mkdirSync(dirTarget);
+  assert.throws(()=>writeFileAtomic(dirTarget,'{}'));
+  assert.deepEqual(fs.readdirSync(root).filter(n=>n.endsWith('.tmp')),[]);
+
+  // writeConfigurationFile creates .bak on update and survives primary corruption
+  writeConfigurationFile(root,{displayName:'First',remoteOrigin:'https://first.example.com'});
+  writeConfigurationFile(root,{displayName:'Second',remoteOrigin:'https://second.example.com'});
+  assert.equal(fs.statSync(path.join(root,'.private/config.json.bak')).mode&0o777,0o600);
+  fs.writeFileSync(path.join(root,'.private/config.json'),'{corrupted');
+  const recovered=readConfigurationFile(root);
+  assert.equal(recovered.displayName,'First');
+  assert.equal(recovered.remoteOrigin,'https://first.example.com');
  }finally{
   fs.rmSync(root,{recursive:true,force:true});
  }

@@ -26,7 +26,8 @@ for(const name of ['recovery.mjs','public-access.mjs','file-preview.mjs','browse
 ensureInstallation(root);writeFrontendConfiguration(root);
 fs.mkdirSync(path.dirname(descriptor),{recursive:true,mode:0o700});writeFileAtomic(descriptor,JSON.stringify({root,label},null,2),{mode:0o600});
 const catalogPath=path.join(root,'.private/catalog.json');
-const catalog=JSON.parse(fs.readFileSync(catalogPath,'utf8'));
+const catalog=readJsonObject(catalogPath,{maxBytes:4*1024*1024,label:'.private/catalog.json'});
+if(!catalog||!Array.isArray(catalog.skills)||!Array.isArray(catalog.agents))throw new Error('Invalid configuration in .private/catalog.json.');
 for(const skill of catalog.skills)skill.path=path.join(root,'.private/skills',skill.id,'SKILL.md');
 writeFileAtomic(catalogPath,JSON.stringify(catalog,null,2),{mode:0o600});
 const tokenFile=path.join(root,'.runtime/buzz-token');if(!fs.existsSync(tokenFile)){const token=randomBytes(32).toString('base64url');const clientsFile=path.join(root,'.runtime/a2a-clients.json');const data=fs.existsSync(clientsFile)?JSON.parse(fs.readFileSync(clientsFile,'utf8')):{clients:[]};data.clients.push({id:randomUUID(),name:'Buzz local',hash:createHash('sha256').update(token).digest('hex'),agentIds:catalog.agents.map(a=>a.id),createdAt:new Date().toISOString()});fs.writeFileSync(clientsFile,JSON.stringify(data,null,2),{mode:0o600});fs.writeFileSync(tokenFile,token,{mode:0o600});}

@@ -91,26 +91,47 @@ export function ensureInstallation(root){
  return readConfiguration(root);
 }
 
-export function readConfiguration(root){
+export function readConfigurationFile(root){
  const file=path.join(root,'.private/config.json');
  const backupFile=path.join(root,'.private/config.json.bak');
- let input;
  try{
-  input=readJsonObject(file,{maxBytes:MAX_CONFIG_BYTES,label:'.private/config.json'});
+  return readJsonObject(file,{maxBytes:MAX_CONFIG_BYTES,label:'.private/config.json'})||{};
  }catch(err){
   if(err?.code==='CONFIG_CORRUPT'){
    try{
     const backup=readJsonObject(backupFile,{maxBytes:MAX_CONFIG_BYTES,label:'.private/config.json.bak'});
     if(backup){
-     const recovered=validateConfiguration(backup);
+     validateConfiguration(backup);
      console.warn('Recovered configuration from .private/config.json.bak after .private/config.json could not be read.');
-     return recovered;
+     return backup;
     }
    }catch{}
   }
   throw err;
  }
- return validateConfiguration(input||{});
+}
+
+export function writeConfigurationFile(root,data){
+ if(!data||typeof data!=='object'||Array.isArray(data)){
+  throw new Error('Configuration must be a JSON object.');
+ }
+ validateConfiguration(data);
+ const dir=path.join(root,'.private');
+ fs.mkdirSync(dir,{recursive:true,mode:0o700});
+ const file=path.join(dir,'config.json');
+ const backupFile=path.join(dir,'config.json.bak');
+ try{
+  const current=readJsonObject(file,{maxBytes:MAX_CONFIG_BYTES,label:'.private/config.json'});
+  if(current){
+   validateConfiguration(current);
+   writeFileAtomic(backupFile,JSON.stringify(current,null,2),{mode:0o600});
+  }
+ }catch{}
+ writeFileAtomic(file,JSON.stringify(data,null,2),{mode:0o600});
+}
+
+export function readConfiguration(root){
+ return validateConfiguration(readConfigurationFile(root));
 }
 
 export function writeFrontendConfiguration(root,config=readConfiguration(root)){
