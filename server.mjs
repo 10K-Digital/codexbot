@@ -44,7 +44,7 @@ state.attachments??={};state.channels??=[];
 const persist=()=>atomic(stateFile,state);
 persist();
 const browser=virtualBrowser(path.join(DATA,'browser-profile'));
-const push=createPush({directory:DATA,subject:SITE||'https://localhost',state});
+const push=createPush({directory:DATA,subject:SITE||'https://localhost',state,onError:({deviceId,statusCode,code,timedOut,failures})=>{console.warn(`Push delivery failed [device=${deviceId} status=${statusCode??'none'} code=${code??'none'} timeout=${timedOut} failures=${failures}]`);}});
 const attachments=createAttachmentStore({directory:path.join(DATA,'uploads'),records:state.attachments,persist,frameOrigins:[SITE,REMOTE].filter(Boolean)});
 const byAgent=new Map(catalog.agents.map(a=>[a.id,a])),threads=new Map(),threadAgent=new Map(),running=new Map(),pending=new Map(),requests=new Map();
 let rpcSeq=0,child,ready=false,account=null,connectionError=null,connectionPromise=null,voiceResetPromise=Promise.resolve();
@@ -312,8 +312,8 @@ const server=http.createServer(async(req,res)=>{
    }
    if(url.pathname==='/api/browser')return send(200,await browser.action(b));
    if(url.pathname==='/api/push/subscribe')return send(200,push.subscribe(b));
-   if(url.pathname==='/api/push/unsubscribe'){push.remove(b.endpoint);return send(200,{ok:true});}
-   if(url.pathname==='/api/push/read'){push.read(b.conversationId,b.through);return send(200,{ok:true});}
+   if(url.pathname==='/api/push/unsubscribe'){if(!b||typeof b!=='object'||Array.isArray(b))throw Error('Requisição inválida.');push.remove(b.endpoint);return send(200,{ok:true});}
+   if(url.pathname==='/api/push/read'){if(!b||typeof b!=='object'||Array.isArray(b))throw Error('Requisição inválida.');push.read(b.conversationId,b.through);return send(200,{ok:true});}
    if(url.pathname==='/api/threads')return send(201,messageThreads.create(b.messageId));
    if(url.pathname==='/api/send'){const branch=b.threadId?messageThreads.get(b.threadId):null;if(b.threadId&&!branch)throw Error('Thread desconhecida.');if(branch){if(branch.baseConversationId.startsWith('channel:'))b.channelId=branch.baseConversationId.slice(8);else b.agentId=branch.baseConversationId;}const channel=b.channelId?state.channels.find(c=>c.id===b.channelId):null;if(b.channelId&&!channel)throw Error('Canal não encontrado.');
     const pool=channel?catalog.agents.filter(a=>channel.members.includes(a.id)):catalog.agents;const defaults=channel?channel.members:[b.agentId];const targets=resolveTargets(b.text||'',pool,defaults);
