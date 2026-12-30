@@ -70,3 +70,43 @@ test('live voice cancels pending start immediately on abort signal and preserves
  await assert.rejects(pending2,/encerrada/);
  assert.deepEqual(ended,['disconnected','closed']);
 });
+
+test('live voice finishes job when abort fires while begin is still pending',async()=>{
+ let releaseBegin;
+ const finished=[];
+ const live=createLiveVoice({
+  rpc:async()=>{},
+  begin:()=>new Promise(resolve=>{releaseBegin=resolve;}),
+  finish:async(job,reason)=>finished.push({job,reason}),
+  transcript:()=>{}
+ });
+ const ac=new AbortController();
+ const pending=live.start({agentId:'gm',sdp:'v=0 offer',signal:ac.signal});
+ ac.abort();
+ await new Promise(r=>setImmediate(r));
+ assert.deepEqual(finished,[]);
+ const job={id:'job-late',threadId:'thread-late'};
+ releaseBegin(job);
+ await assert.rejects(pending,/encerrada/);
+ assert.equal(finished.length,1);
+ assert.equal(finished[0].job,job);
+ assert.equal(finished[0].reason,'disconnected');
+ assert.ok(job.error);
+});
+
+test('live voice preserves closed reason when abort fires right after realtime closed before catch',async()=>{
+ const finished=[];
+ const live=createLiveVoice({
+  rpc:async()=>{},
+  begin:async()=>({id:'job-closed',threadId:'thread-closed'}),
+  finish:async(job,reason)=>finished.push({jobId:job?.id,reason}),
+  transcript:()=>{}
+ });
+ const ac=new AbortController();
+ const pending=live.start({agentId:'gm',sdp:'v=0 offer',signal:ac.signal});
+ await new Promise(r=>setImmediate(r));
+ live.event({method:'thread/realtime/closed',params:{threadId:'thread-closed'}});
+ ac.abort();
+ await assert.rejects(pending,/encerrada/);
+ assert.deepEqual(finished,[{jobId:'job-closed',reason:'closed'}]);
+});
