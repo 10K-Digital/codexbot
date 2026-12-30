@@ -304,7 +304,10 @@ document.addEventListener('focusin',e=>{if(!creation.contains(e.target))toggleCr
 $('#edit-profile').onclick=()=>channel()?editChannel(channel()):editAgent(branch()?state.agents.find(a=>a.id===branch().agentId):agent());
 
 if(hash.has('conversation'))requestedConversation=hash.get('conversation');;
-const feedbackUI=setupFeedback({api,el,button,iconButton,openDialog,toast,refresh,getState:()=>state});
+const feedbackUI=setupFeedback({api,el,button,iconButton,openDialog,toast,refresh,getState:()=>state,getSelected:()=>selected,onNavigate:(conversationId,messageId)=>{selectAgent(conversationId);setTab('chat');if(messageId)requestAnimationFrame(()=>{const node=document.querySelector('article[data-message-id="'+CSS.escape(messageId)+'"]');if(node){node.scrollIntoView({behavior:'smooth',block:'center'});node.classList.add('feedback-highlight');setTimeout(()=>node.classList.remove('feedback-highlight'),2600);}});}});
+const headerFeedbackBtn=iconButton('Central de feedbacks','thumbsup',()=>feedbackUI.center('items'));
+headerFeedbackBtn.id='feedback-center-trigger';
+$('.header-actions').insertBefore(headerFeedbackBtn,$('#agent-info'));
 globalThis.CODEXBOT_BOOT?.attach();
 translateStatic();renderFiles();resizePrompt();
 render();refresh().then(()=>{if(restoredView.tab)setTab(restoredView.tab);if(restoredView.scroll!==undefined)$('#messages').scrollTop=restoredView.scroll;});setInterval(()=>{if(!document.hidden)void refresh();},2000);

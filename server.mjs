@@ -298,6 +298,11 @@ const server=http.createServer(async(req,res)=>{
    if(req.method==='GET'&&url.pathname==='/api/skill'){const s=catalog.skills.find(s=>s.id===url.searchParams.get('id'));if(!s)return send(404,{error:'Skill não encontrada'});if(isNativeSkill(s))return send(403,{error:'As instruções de skills nativas são gerenciadas pelo sistema.'});return send(200,manage.readSkill(s.id));}
    if(req.method!=='POST')return send(405,{error:'Método não permitido'});const b=await body(req);
    if(url.pathname==='/api/feedback/rate')return send(200,feedback.rate(b));
+   if(url.pathname==='/api/feedback/preview')return send(200,feedback.previewContext(b));
+   if(url.pathname==='/api/feedback/create')return send(200,feedback.create(b));
+   if(url.pathname==='/api/feedback/update')return send(200,feedback.update(b));
+   if(url.pathname==='/api/feedback/group')return send(200,feedback.groupAction(b));
+   if(url.pathname==='/api/feedback/export')return send(200,feedback.exportSummary(b));
    if(url.pathname==='/api/feedback/settings')return send(200,feedback.settings(b));
    if(url.pathname==='/api/feedback/decision')return send(200,feedback.decide(b));
    if(url.pathname==='/api/feedback/review')return send(200,feedback.startReview());
