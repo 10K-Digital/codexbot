@@ -149,11 +149,12 @@ function loadSavedView(storage){
  }catch{return {view:'all',folderId:null};}
 }
 
-export function setupConversationOrganization({api,el,button,icon,t,toast,openDialog,closeDialog,refresh,getState,onStateChange,storage=globalThis.localStorage}){
+export function setupConversationOrganization({api,el,button,icon,t,toast,openDialog,closeDialog,refresh,getState,onStateChange,onExportSelected,storage=globalThis.localStorage}){
  const saved=loadSavedView(storage);
  let view=saved.view;
  let folderId=saved.folderId;
  let batchMode=false;
+ let batchMoveFolderId='';
  let lastControlsKey='';
  const selectedIds=new Set();
 
@@ -401,6 +402,9 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
    moveSelect.dataset.orgFocus='batch-select';
    moveSelect.append(el('option',{value:''},t('Sem pasta (geral)')));
    for(const folder of organization.folders)moveSelect.append(el('option',{value:folder.id},folder.name));
+   if(batchMoveFolderId&&!organization.folders.some(f=>f.id===batchMoveFolderId))batchMoveFolderId='';
+   moveSelect.value=batchMoveFolderId;
+   moveSelect.onchange=()=>{batchMoveFolderId=moveSelect.value;};
    const moveBtn=button(t('Mover'),async()=>{
     if(!selectedIds.size)return toast(t('Selecione ao menos uma conversa.'));
     await runAction({action:'move',conversationIds:[...selectedIds],folderId:moveSelect.value||null},t('Conversas movidas.'));
@@ -426,6 +430,15 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
    archiveBtn.disabled=!selectedIds.size;
 
    batchBar.append(countLabel,moveSelect,moveBtn,pinBtn,archiveBtn);
+   if(typeof onExportSelected==='function'){
+    const exportBtn=button(t('Exportar'),()=>{
+     if(!selectedIds.size)return toast(t('Selecione ao menos uma conversa.'));
+     onExportSelected([...selectedIds]);
+    },'org-batch-action');
+    exportBtn.dataset.orgFocus='batch-export';
+    exportBtn.disabled=!selectedIds.size;
+    batchBar.append(exportBtn);
+   }
    wrap.append(batchBar);
   }
 
@@ -433,6 +446,7 @@ export function setupConversationOrganization({api,el,button,icon,t,toast,openDi
   if(activeFocusKey){
    const nextTarget=container.querySelector(`[data-org-focus="${CSS.escape(activeFocusKey)}"]`);
    if(nextTarget&&!nextTarget.disabled)nextTarget.focus();
+   else if(activeFocusKey.startsWith('batch-'))container.querySelector('[data-org-focus="batch-toggle"]')?.focus();
   }
  }
 

@@ -50,6 +50,7 @@ export function downloadTextFile(filename, content, mime) {
 export function openExportDialog({
   state,
   selected,
+  initialConversationIds,
   getConversationMessages,
   api,
   el,
@@ -59,7 +60,17 @@ export function openExportDialog({
   toast,
 }) {
   const conversations = listExportableConversations(state, t);
-  const selectedIds = new Set(selected && conversations.some((c) => c.id === selected) ? [selected] : conversations.slice(0, 1).map((c) => c.id));
+  const validIds = new Set(conversations.map((c) => c.id));
+  const requestedIds = Array.isArray(initialConversationIds)
+    ? initialConversationIds.filter((id) => typeof id === 'string' && validIds.has(id))
+    : [];
+  const selectedIds = new Set(
+    requestedIds.length
+      ? requestedIds
+      : selected && validIds.has(selected)
+        ? [selected]
+        : conversations.slice(0, 1).map((c) => c.id)
+  );
   let format = 'markdown';
   let useRange = false;
   let fromMessageId = '';

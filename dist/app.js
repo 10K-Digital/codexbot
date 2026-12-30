@@ -84,7 +84,22 @@ function selectAgent(id){
  selected=id;localStorage.setItem('equipe-selected',id);$('#prompt').value=drafts[id]||'';resizePrompt();renderFiles();
  lastRender='';panelKey='';setMenu(false);setTab(tabMemory.get(id));render();$('#messages').scrollTop=$('#messages').scrollHeight;
 }
-const orgUI=setupConversationOrganization({api,el,button,icon,t,toast,openDialog,closeDialog:()=>$('#dialog').close(),refresh,getState:()=>state,onStateChange:()=>{navKey='';nav();}});
+function openConversationExport(initialConversationIds){
+ if(!connected)return;
+ openExportDialog({
+  state,
+  selected,
+  initialConversationIds,
+  getConversationMessages:id=>[...new Map([...(olderMessages[id]||[]),...state.messages.filter(m=>(m.conversationId||m.agentId)===id)].map(m=>[m.id,m])).values()],
+  api,
+  el,
+  button,
+  t,
+  openDialog,
+  toast
+ });
+}
+const orgUI=setupConversationOrganization({api,el,button,icon,t,toast,openDialog,closeDialog:()=>$('#dialog').close(),refresh,getState:()=>state,onStateChange:()=>{navKey='';nav();},onExportSelected:ids=>openConversationExport(ids)});
 $('#agents').addEventListener('keydown',e=>orgUI.handleNavKeydown(e,$('#agents')));
 $('#sidebar').addEventListener('keydown',e=>{if(e.key==='Escape'&&orgUI.getViewState().batchMode){e.preventDefault();orgUI.toggleBatchMode(false);}});
 function addAttention(button,id,includeThreads=false){const {unread,approvals,tasks,total}=attention(state,id,seen,includeThreads);if(!total)return;const label=[unread?t('{count} respostas novas',{count:unread}):'',approvals+tasks?t('{count} pendências para você',{count:approvals+tasks}):''].filter(Boolean).join(' · ');const badge=el('span',{class:'unread-count'+(approvals+tasks?' needs-approval':''),'aria-label':label,title:label},total>99?'99+':String(total));button.append(badge);button.setAttribute('aria-label',(button.getAttribute('aria-label')||button.textContent)+' · '+label);}
@@ -92,7 +107,7 @@ function nav(){
  const query=$('#agent-search').value.trim().toLocaleLowerCase(locale());
  const org=normalizeClientOrganization(state.conversationOrganization);
  const viewState=orgUI.getViewState();
- const key=JSON.stringify([selected,query,viewState.view,viewState.folderId,viewState.batchMode,[...viewState.selectedIds],org,state.agents,state.channels,state.messageThreads,state.jobs.map(j=>[j.id,j.agentId,j.status]),state.messages.map(m=>[m.agentId,m.conversationId,m.id,m.streaming,m.superseded,!!m.card?.response]),state.approvals,seen]);if(key===navKey)return;navKey=key;
+ const key=JSON.stringify([selected,connected,query,viewState.view,viewState.folderId,viewState.batchMode,[...viewState.selectedIds],org,state.agents,state.channels,state.messageThreads,state.jobs.map(j=>[j.id,j.agentId,j.status]),state.messages.map(m=>[m.agentId,m.conversationId,m.id,m.streaming,m.superseded,!!m.card?.response]),state.approvals,seen]);if(key===navKey)return;navKey=key;
  const items=buildConversationItems(state,org);
  const visible=filterAndSortConversations(items,{query,view:viewState.view,folderId:viewState.folderId,locale:locale()});
  const orgBar=$('#conversation-org-bar');
@@ -162,7 +177,11 @@ function nav(){
    const archiveBtn=button('',()=>orgUI.toggleArchive(item.id,item.archived),'conv-action-btn');
    archiveBtn.dataset.focusRole='archive';
    archiveBtn.append(icon(item.archived?'restore':'archive'));archiveBtn.title=t(item.archived?'Restaurar conversa':'Arquivar conversa');archiveBtn.setAttribute('aria-label',t(item.archived?'Restaurar {name}':'Arquivar {name}',{name:item.name}));
-   actions.append(pinBtn,moveBtn,archiveBtn);
+   const exportBtn=button('',()=>openConversationExport([item.id]),'conv-action-btn');
+   exportBtn.dataset.focusRole='export';
+   exportBtn.disabled=!connected;
+   exportBtn.append(icon('download'));exportBtn.title=t('Exportar conversa');exportBtn.setAttribute('aria-label',t('Exportar {name}',{name:item.name}));
+   actions.append(pinBtn,moveBtn,archiveBtn,exportBtn);
    row.append(actions);
   }
   next.push(row);
@@ -300,7 +319,7 @@ function setMenu(open){menuOpen=open&&matchMedia('(max-width:760px)').matches;$(
 $('#open-menu').onclick=()=>setMenu(true);$('#close-menu').onclick=$('#menu-backdrop').onclick=()=>{setMenu(false);$('#open-menu').focus();};
 $('#agent-search').oninput=nav;
 $('#agent-info').onclick=()=>{const box=el('div');box.append(el('p',{},agent().description),button(channel()?t('Editar canal'):t('Editar agente'),()=>channel()?editChannel(channel()):editAgent(state.agents.find(a=>a.id===(branch()?.agentId||selected)))));if(!channel())box.append(button(t('Destravar agente'),()=>recoverConversation('agent',branch()?.agentId||selected)),button(t('Excluir agente'),()=>confirmDelete('agent',state.agents.find(a=>a.id===(branch()?.agentId||selected))),'danger'));openDialog(agent().name,box);};
-if($('#export-chat'))$('#export-chat').onclick=()=>openExportDialog({state,selected,getConversationMessages:id=>[...new Map([...(olderMessages[id]||[]),...state.messages.filter(m=>(m.conversationId||m.agentId)===id)].map(m=>[m.id,m])).values()],api,el,button,t,openDialog,toast});
+if($('#export-chat'))$('#export-chat').onclick=()=>openConversationExport();
 document.addEventListener('keydown',e=>{
  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(matchMedia('(max-width:760px)').matches)setMenu(true);$('#agent-search').focus();}
  if(menuOpen&&e.key==='Escape'){setMenu(false);$('#open-menu').focus();}

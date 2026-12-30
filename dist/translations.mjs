@@ -1596,6 +1596,9 @@ Object.assign(messages, {
 });
 
 Object.assign(messages,{
+  "Exportar":{"en":"Export","es":"Exportar"},
+  "Exportar conversa":{"en":"Export conversation","es":"Exportar conversación"},
+  "Exportar {name}":{"en":"Export {name}","es":"Exportar {name}"},
   "Exportar conversas":{"en":"Export conversations","es":"Exportar conversaciones"},
   "Exportação local: o arquivo é gerado no seu Mac e baixado para este dispositivo, sem envio a terceiros.":{"en":"Local export: the file is generated on your Mac and downloaded to this device, with no third-party upload.","es":"Exportación local: el archivo se genera en tu Mac y se descarga en este dispositivo, sin envío a terceros."},
   "Conversas para exportar":{"en":"Conversations to export","es":"Conversaciones para exportar"},
