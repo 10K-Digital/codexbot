@@ -89,10 +89,59 @@ test('backward compatibility with legacy feedback.json without groups or status 
   reviews:[],
   batch:null
  }));
- const loaded=createFeedback(x.args).publicState();
+ const loaded=createFeedback(x.args).centerState();
  assert.equal(loaded.items.length,1);
  assert.equal(loaded.items[0].status,'open');
  assert.equal(loaded.items[0].priority,'medium');
  assert.equal(loaded.items[0].conversationId,x.agent.id);
  assert.deepEqual(loaded.groups,[]);
+});
+
+test('redaction handles JSON secrets, env vars, quoted values, URLs, query params, truncated PEM, and Luhn cards',()=>{
+ const cases=[
+  '{"password":"hunter2secret","api_key":"abc123456"}',
+  'OPENAI_API_KEY=sk-proj-1234567890abcdef DB_PASSWORD=mysecretpass',
+  'client_secret: "frase com espaços secretos"',
+  'senha: minha_senha_forte',
+  'https://example.com/hook?token=supersecret123&ok=1',
+  'postgres://admin:secretpass@db.local/app',
+  'github_pat_11ABCDEF0123456789_abcdef',
+  'CPF: 12345678901',
+  '-----BEGIN '+'PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk',
+ ];
+ for(const c of cases){
+  const r=redactSensitiveText(c);
+  assert.ok(r.redactions>=1,'expected redaction for: '+c);
+ }
+ assert.doesNotMatch(redactSensitiveText('{"password":"hunter2secret"}').text,/hunter2secret/);
+ assert.doesNotMatch(redactSensitiveText('postgres://admin:secretpass@db.local/app').text,/secretpass/);
+ assert.doesNotMatch(redactSensitiveText('-----BEGIN '+'PRIVATE KEY-----\nMIIEvgIBADAN').text,/MIIEvgIBADAN/);
+ // Timestamp should NOT be redacted as a card number
+ const ts=redactSensitiveText('timestamp 1700000000000');
+ assert.equal(ts.redactions,0);
+ assert.equal(ts.text,'timestamp 1700000000000');
+});
+
+test('publicState stays lightweight, includeContext toggle clears context, and channel feedback uses last responder',t=>{
+ const x=fixture(t);
+ const other={id:'analyst',name:'Analyst',description:'Analyze.',skills:[]};
+ x.catalog.agents.push(other);
+ x.state.channels=[{id:'ops',name:'Ops',members:[x.agent.id,other.id]}];
+ x.state.messages.push({id:'ch1',role:'assistant',agentId:other.id,conversationId:'channel:ops',text:'Reply from analyst'});
+
+ // Channel feedback resolves to last responding agent
+ const chState=x.f.create({conversationId:'channel:ops',comment:'Good channel reply',rating:1});
+ assert.equal(chState.items[0].agentId,other.id);
+
+ // publicState omits heavy items array; centerState includes it
+ assert.equal(x.f.publicState().items,undefined);
+ assert.ok(Array.isArray(x.f.centerState().items));
+
+ // Unchecking includeContext clears stored context even when rating/comment unchanged
+ x.f.rate({messageId:'a',rating:-1,comment:'Keep concise',includeContext:true});
+ assert.ok(x.f.centerState().items.find(i=>i.messageId==='a').contextPreview.length>0);
+ x.f.rate({messageId:'a',rating:-1,comment:'Keep concise',includeContext:false});
+ const cleared=x.f.centerState().items.find(i=>i.messageId==='a');
+ assert.equal(cleared.includeContext,false);
+ assert.equal(cleared.contextPreview,'');
 });

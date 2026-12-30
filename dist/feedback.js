@@ -36,14 +36,14 @@ export function setupFeedback({api,el,button,iconButton,openDialog,toast,refresh
  function openComposer({messageId=null,conversationId=null,initialRating=0}={}){
   const state=getState();
   const targetConv=conversationId||getSelected();
-  const existing=messageId?(state.feedback?.items||[]).find(f=>f.messageId===messageId):null;
+  const savedRating=messageId?state.feedback?.ratings?.[messageId]:null;
   const groups=state.feedback?.groups||[];
 
   const box=el('div',{class:'feedback-form'});
   const errorBox=el('p',{class:'feedback-error',role:'alert',hidden:''});
   const setError=msg=>{errorBox.textContent=msg||'';errorBox.hidden=!msg;};
 
-  let rating=initialRating||(existing?.rating??(messageId?-1:0));
+  let rating=initialRating||(savedRating?.rating??(messageId?-1:0));
   const ratingWrap=el('div',{class:'feedback-rating-row',role:'group','aria-label':t('Tipo de avaliação')});
   const ratingButtons=[];
   const ratingChoices=messageId?[[1,'Gostei'],[-1,'Não gostei']]:[[1,'Positivo'],[-1,'Negativo'],[0,'Observação']];
@@ -58,16 +58,16 @@ export function setupFeedback({api,el,button,iconButton,openDialog,toast,refresh
   }
 
   const titleInput=el('input',{type:'text',maxlength:'160',placeholder:t('Resumo curto (opcional)'),'aria-label':t('Título do feedback')});
-  titleInput.value=existing?.title||'';
+  titleInput.value='';
 
   const commentInput=el('textarea',{rows:'4',maxlength:'4000','aria-label':t('Comentário do feedback'),placeholder:t('Descreva o que aconteceu, o que manter ou o que melhorar...')});
-  commentInput.value=existing?.comment||'';
+  commentInput.value=savedRating?.comment||'';
 
   const metaGrid=el('div',{class:'feedback-meta-grid'});
-  const prioritySel=makeSelect(Object.entries(PRIORITY_LABELS),existing?.priority||(rating===-1?'medium':'low'),'Prioridade');
-  const categorySel=makeSelect(Object.entries(CATEGORY_LABELS),existing?.category||'quality','Categoria');
+  const prioritySel=makeSelect(Object.entries(PRIORITY_LABELS),rating===-1?'medium':'low','Prioridade');
+  const categorySel=makeSelect(Object.entries(CATEGORY_LABELS),'quality','Categoria');
   const groupOptions=[['','Sem grupo'],...groups.map(g=>[g.id,g.name])];
-  const groupSel=makeSelect(groupOptions,existing?.groupId||'','Grupo');
+  const groupSel=makeSelect(groupOptions,'','Grupo');
   const wrapField=(lbl,ctrl)=>{const l=el('label',{class:'feedback-field'});l.append(el('span',{},t(lbl)),ctrl);return l;};
   metaGrid.append(wrapField('Prioridade',prioritySel),wrapField('Categoria',categorySel),wrapField('Grupo',groupSel));
 
@@ -131,6 +131,15 @@ export function setupFeedback({api,el,button,iconButton,openDialog,toast,refresh
 
   void api('feedback/preview',messageId?{messageId}:{conversationId:targetConv})
    .then(res=>{
+    if(res.existing){
+     if(!titleInput.value&&res.existing.title)titleInput.value=res.existing.title;
+     if(!commentInput.value&&res.existing.comment)commentInput.value=res.existing.comment;
+     if(res.existing.priority)prioritySel.value=res.existing.priority;
+     if(res.existing.category)categorySel.value=res.existing.category;
+     if(res.existing.groupId)groupSel.value=res.existing.groupId;
+     includeContext.checked=res.existing.includeContext!==false;
+     previewSection.hidden=!includeContext.checked;
+    }
     const count=res.redactionCount||0;
     previewBadge.textContent=count>0?t('{count} dado(s) sensível(is) removido(s)',{count}):t('Nenhum dado sensível detectado');
     previewBody.textContent=res.preview||t('Sem mensagens anteriores para incluir no contexto.');
