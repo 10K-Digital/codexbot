@@ -358,26 +358,53 @@ test('redacts URL passwords with literal ? or # across preview and all export fo
     'postgres://demo:pass?word1@db.example.invalid/app',
     'postgres://demo:pass#word2@db.example.invalid/app',
     'postgres://demo:p?a#s@word3@db.example.invalid:5432/app',
-    'redis://:emptyuser?pass#4@cache.example.invalid:6379/0',
-    'redis://:s3cretpass5@cache.example.invalid:6379/0',
+    'postgres://demo:1234?numpass4@db.example.invalid/app',
+    'postgres://demo:1234#numpass5@db.example.invalid/app',
+    'redis://:emptyuser?pass#6@cache.example.invalid:6379/0',
+    'redis://:2024#numempty7@cache.example.invalid:6379/0',
+    'redis://:s3cretpass8@cache.example.invalid:6379/0',
+    'https://demo:web?pass#9@api.example.invalid/v1',
     'http://localhost:3000?email=alice@example.invalid',
     'http://localhost:3000#contact=bob@example.invalid',
+    'http://[::1]:3000?email=ipv6@example.invalid',
     'https://example.invalid:8443/path?email=carol@example.invalid#top',
     'https://example.invalid?email=dave@example.invalid',
   ];
 
   const text = sampleLines.join('\n');
-  const redacted = redactSecretsInText(text, { count: 0 });
-  for (const leak of ['pass?word1', 'pass#word2', 'p?a#s@word3', 'emptyuser?pass#4', 's3cretpass5']) {
+  const counter = { count: 0 };
+  const redacted = redactSecretsInText(text, counter);
+  assert.equal(counter.count, 9);
+  for (const leak of [
+    'pass?word1',
+    'pass#word2',
+    'p?a#s@word3',
+    '1234?numpass4',
+    '1234#numpass5',
+    'emptyuser?pass#6',
+    '2024#numempty7',
+    's3cretpass8',
+    'web?pass#9',
+  ]) {
     assert.ok(!redacted.includes(leak), `Expected ${leak} to be redacted`);
   }
-  assert.match(redacted, /postgres:\/\/\[REDACTED\]@db\.example\.invalid\/app/);
-  assert.match(redacted, /postgres:\/\/\[REDACTED\]@db\.example\.invalid:5432\/app/);
-  assert.match(redacted, /redis:\/\/\[REDACTED\]@cache\.example\.invalid:6379\/0/);
-  assert.match(redacted, /http:\/\/localhost:3000\?email=alice@example\.invalid/);
-  assert.match(redacted, /http:\/\/localhost:3000#contact=bob@example\.invalid/);
-  assert.match(redacted, /https:\/\/example\.invalid:8443\/path\?email=carol@example\.invalid#top/);
-  assert.match(redacted, /https:\/\/example\.invalid\?email=dave@example\.invalid/);
+  const redactedLines = redacted.split('\n');
+  assert.deepEqual(redactedLines, [
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgres://[REDACTED]@db.example.invalid:5432/app',
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'postgres://[REDACTED]@db.example.invalid/app',
+    'redis://[REDACTED]@cache.example.invalid:6379/0',
+    'redis://[REDACTED]@cache.example.invalid:6379/0',
+    'redis://[REDACTED]@cache.example.invalid:6379/0',
+    'https://[REDACTED]@api.example.invalid/v1',
+    'http://localhost:3000?email=alice@example.invalid',
+    'http://localhost:3000#contact=bob@example.invalid',
+    'http://[::1]:3000?email=ipv6@example.invalid',
+    'https://example.invalid:8443/path?email=carol@example.invalid#top',
+    'https://example.invalid?email=dave@example.invalid',
+  ]);
 
   const state = {
     messages: [
@@ -405,12 +432,23 @@ test('redacts URL passwords with literal ? or # across preview and all export fo
       format,
       redactSecrets: true,
     });
-    assert.ok(exported.stats.redactionsCount >= 5, `Expected at least 5 redactions in ${format}`);
-    for (const leak of ['pass?word1', 'pass#word2', 'p?a#s@word3', 'emptyuser?pass#4', 's3cretpass5']) {
+    assert.equal(exported.stats.redactionsCount, 9, `Expected exact 9 redactions in ${format}`);
+    for (const leak of [
+      'pass?word1',
+      'pass#word2',
+      'p?a#s@word3',
+      '1234?numpass4',
+      '1234#numpass5',
+      'emptyuser?pass#6',
+      '2024#numempty7',
+      's3cretpass8',
+      'web?pass#9',
+    ]) {
       assert.ok(!exported.content.includes(leak), `Expected ${leak} to be redacted in ${format}`);
     }
     assert.ok(exported.content.includes('alice@example.invalid'), `Expected query email preserved in ${format}`);
     assert.ok(exported.content.includes('bob@example.invalid'), `Expected fragment email preserved in ${format}`);
+    assert.ok(exported.content.includes('ipv6@example.invalid'), `Expected IPv6 query email preserved in ${format}`);
     assert.ok(exported.content.includes('carol@example.invalid'), `Expected path+query email preserved in ${format}`);
     assert.ok(exported.content.includes('dave@example.invalid'), `Expected host+query email preserved in ${format}`);
   }
