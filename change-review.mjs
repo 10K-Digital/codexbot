@@ -239,10 +239,10 @@ async function collectGitConfigOverrides(cwd){
   const key=decoder.decode(keyBuf);
   if(seen.has(key))continue;
   const lower=key.toLowerCase();
-  if(/^filter\..*\.(?:clean|smudge|process)$/.test(lower)||/^diff\..*\.(?:textconv|command)$/.test(lower)){
+  if(/^filter\..*\.(?:clean|smudge|process)$/s.test(lower)||/^diff\..*\.(?:textconv|command)$/s.test(lower)){
    seen.add(key);
    overrides.push([key,'']);
-  }else if(/^filter\..*\.required$/.test(lower)){
+  }else if(/^filter\..*\.required$/s.test(lower)){
    seen.add(key);
    overrides.push([key,'false']);
   }
