@@ -352,3 +352,66 @@ test('redacts long secret values (>256 chars) completely and handles long key pr
     `{"${longPrefix.toLowerCase()}": "[REDACTED]"}`
   );
 });
+
+test('redacts URL passwords with literal ? or # across preview and all export formats without over-redacting normal URLs', () => {
+  const sampleLines = [
+    'postgres://demo:pass?word1@db.example.invalid/app',
+    'postgres://demo:pass#word2@db.example.invalid/app',
+    'postgres://demo:p?a#s@word3@db.example.invalid:5432/app',
+    'redis://:emptyuser?pass#4@cache.example.invalid:6379/0',
+    'redis://:s3cretpass5@cache.example.invalid:6379/0',
+    'http://localhost:3000?email=alice@example.invalid',
+    'http://localhost:3000#contact=bob@example.invalid',
+    'https://example.invalid:8443/path?email=carol@example.invalid#top',
+    'https://example.invalid?email=dave@example.invalid',
+  ];
+
+  const text = sampleLines.join('\n');
+  const redacted = redactSecretsInText(text, { count: 0 });
+  for (const leak of ['pass?word1', 'pass#word2', 'p?a#s@word3', 'emptyuser?pass#4', 's3cretpass5']) {
+    assert.ok(!redacted.includes(leak), `Expected ${leak} to be redacted`);
+  }
+  assert.match(redacted, /postgres:\/\/\[REDACTED\]@db\.example\.invalid\/app/);
+  assert.match(redacted, /postgres:\/\/\[REDACTED\]@db\.example\.invalid:5432\/app/);
+  assert.match(redacted, /redis:\/\/\[REDACTED\]@cache\.example\.invalid:6379\/0/);
+  assert.match(redacted, /http:\/\/localhost:3000\?email=alice@example\.invalid/);
+  assert.match(redacted, /http:\/\/localhost:3000#contact=bob@example\.invalid/);
+  assert.match(redacted, /https:\/\/example\.invalid:8443\/path\?email=carol@example\.invalid#top/);
+  assert.match(redacted, /https:\/\/example\.invalid\?email=dave@example\.invalid/);
+
+  const state = {
+    messages: [
+      {
+        id: 'm1',
+        conversationId: 'general',
+        agentId: 'general',
+        role: 'user',
+        text,
+        createdAt: '2026-12-30T17:00:00.000Z',
+      },
+    ],
+    channels: [],
+    messageThreads: [],
+    jobs: [],
+    exchanges: [],
+  };
+  const agents = [{ id: 'general', name: 'Helper' }];
+
+  for (const format of ['markdown', 'json', 'html']) {
+    const exported = buildConversationExport({
+      state,
+      agents,
+      conversationIds: ['general'],
+      format,
+      redactSecrets: true,
+    });
+    assert.ok(exported.stats.redactionsCount >= 5, `Expected at least 5 redactions in ${format}`);
+    for (const leak of ['pass?word1', 'pass#word2', 'p?a#s@word3', 'emptyuser?pass#4', 's3cretpass5']) {
+      assert.ok(!exported.content.includes(leak), `Expected ${leak} to be redacted in ${format}`);
+    }
+    assert.ok(exported.content.includes('alice@example.invalid'), `Expected query email preserved in ${format}`);
+    assert.ok(exported.content.includes('bob@example.invalid'), `Expected fragment email preserved in ${format}`);
+    assert.ok(exported.content.includes('carol@example.invalid'), `Expected path+query email preserved in ${format}`);
+    assert.ok(exported.content.includes('dave@example.invalid'), `Expected host+query email preserved in ${format}`);
+  }
+});
