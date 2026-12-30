@@ -13,9 +13,13 @@ const MAX_SEND_TIMEOUT_MS=60000;
 const MAX_FAILURES=1000;
 const MAX_AGENT_NAME_LEN=80;
 const MAX_CONVERSATION_LEN=160;
+function sanitizeId(value,maxLen){
+ if(typeof value!=='string')return '';
+ return value.replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,maxLen);
+}
 function sanitizeText(value,maxLen){
  if(typeof value!=='string')return '';
- return redactSecrets(value).replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,maxLen);
+ return sanitizeId(redactSecrets(value),maxLen);
 }
 function parseRetryAfterMs(error,currentNow){
  const headers=error&&typeof error==='object'?error.headers:null;
@@ -92,7 +96,7 @@ export function createPush({directory,subject,state,send=webpush.sendNotificatio
    const tr=(key,params)=>translate(key,entry.language||'pt',params);
    const rawName=agents.find(a=>a.id===event.agentId)?.name;
    const name=sanitizeText(rawName,MAX_AGENT_NAME_LEN)||tr('Sua equipe');
-   const conversation=sanitizeText(String(event.conversation??''),MAX_CONVERSATION_LEN);
+   const conversation=sanitizeId(String(event.conversation??''),MAX_CONVERSATION_LEN);
    const payload={title:event.type==='approval'?tr('Aprovação pendente'):event.type==='task'?tr('Tarefa pendente'):tr('{name} respondeu',{name}),body:event.type!=='reply'?tr('{name} precisa da sua revisão.',{name}):tr('Há uma resposta não lida na sua equipe.'),tag:event.type+':'+conversation,conversation,badge:events.length};
    try{
     await withTimeout(()=>send(entry.subscription,JSON.stringify(payload),options),effectiveTimeoutMs);

@@ -36,11 +36,13 @@ export function executionAvailable(running,agents,agentId,{resume=false,limit=2}
 export function redactSecrets(value){
  if(typeof value!=='string'||!value)return '';
  return value
-  .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,'[REDACTED_PRIVATE_KEY]')
+  .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,'[REDACTED_PRIVATE_KEY]')
+  .replace(/\b(Authorization|Proxy-Authorization)\s*:\s*(?:(Bearer|Basic|Token)\s+)?[^\r\n,;]+/gi,(_,h,scheme)=>`${h}: ${scheme?scheme+' ':''}[REDACTED]`)
+  .replace(/\b(Set-Cookie|Cookie)\s*:\s*[^\r\n]+/gi,'$1: [REDACTED]')
   .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi,'$1 [REDACTED]')
   .replace(/(?<![A-Za-z0-9])(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,})\b/g,'[REDACTED]')
-  .replace(/(https?:\/\/)([^/\s:@]+:[^/\s@]+)@/gi,'$1[REDACTED]@')
-  .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|device[_-]?token|token|secret|password|passwd|p256dh|auth|private[_-]?key|vapid[_-]?key)\b(\s*[:=]\s*)(["']?)[^\s,;'"&)}\]]+\3/gi,'$1$2$3[REDACTED]$3');
+  .replace(/(https?:\/\/)([^/\s@]+)@/gi,'$1[REDACTED]@')
+  .replace(/(["']?)([A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|device[_-]?token|client[_-]?secret|private[_-]?key|vapid[_-]?key|token|secret|password|passwd|p256dh|auth))\1(\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;'"&)}\]]+))/gi,(_,kq,key,sep,dq,sq)=>dq!==undefined?`${kq}${key}${kq}${sep}"[REDACTED]"`:sq!==undefined?`${kq}${key}${kq}${sep}'[REDACTED]'`:`${kq}${key}${kq}${sep}[REDACTED]`);
 }
 export function writeJsonAtomic(file,obj,{mode=0o600,dirMode=0o700,spaces=2}={}){
  fs.mkdirSync(path.dirname(file),{recursive:true,mode:dirMode});

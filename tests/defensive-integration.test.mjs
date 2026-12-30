@@ -96,12 +96,12 @@ test('integrated redaction: diagnostic failure memory and push notifications con
   assert.ok(!runtimeFiles.some(f=>f.endsWith('.tmp')));
   assert.equal(fs.statSync(path.join(tmp,'.runtime','task-failures.json')).mode&0o777,0o600);
 
-  // Push notification redacts secrets in agent name, conversation, and onError code
+  // Push notification redacts secrets in agent name and onError code, while preserving routing conversation IDs
   let nowMs=100000;
   const sentPayloads=[];
   const errorEvents=[];
   const state={
-   messages:[{id:'m1',role:'assistant',agentId:'a1',conversationId:`conv token=${secretToken}`,text:'Pronto',createdAt:new Date(nowMs-10000).toISOString()}],
+   messages:[{id:'m1',role:'assistant',agentId:'a1',conversationId:'sk-logistics-support',text:'Pronto',createdAt:new Date(nowMs-10000).toISOString()}],
    jobs:[]
   };
   const pushDir=path.join(tmp,'push');
@@ -115,13 +115,13 @@ test('integrated redaction: diagnostic failure memory and push notifications con
   });
   push.subscribe(makeSub('redact'));
   nowMs+=20000;
-  state.messages.push({id:'m2',role:'assistant',agentId:'a1',conversationId:`thread Bearer ${secretToken}`,text:'Ok',createdAt:new Date(nowMs-10000).toISOString()});
+  state.messages.push({id:'m2',role:'assistant',agentId:'a1',conversationId:'sk-logistics-support\n',text:'Ok',createdAt:new Date(nowMs-10000).toISOString()});
   await push.tick([],[{id:'a1',name:`Agente api_key=${secretToken}\n\r`}]);
 
   assert.equal(sentPayloads.length,1);
   assert.ok(!JSON.stringify(sentPayloads[0]).includes(secretToken));
   assert.ok(sentPayloads[0].title.includes('[REDACTED]'));
-  assert.ok(sentPayloads[0].conversation.includes('[REDACTED]'));
+  assert.equal(sentPayloads[0].conversation,'sk-logistics-support');
 
   // Push persistence uses writeJsonAtomic (0600, no stray .tmp files)
   const pushFiles=fs.readdirSync(pushDir);
@@ -194,10 +194,33 @@ test('push mid-tick remove and re-subscribe preserves new subscription identity 
 test('empty states, legacy data, bounded log, and atomic write cleanup work together',()=>{
  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'codexbot-int-edge-'));
  try{
-  // redactSecrets handles empty/non-string safely
+  // redactSecrets handles empty/non-string safely and redacts JSON, prefixed, quoted, header, URL, and truncated PEM secrets
   assert.equal(redactSecrets(''),'');
   assert.equal(redactSecrets(null),'');
   assert.equal(redactSecrets(undefined),'');
+  const samples=[
+   ['{"password":"hunter2abc","access_token": "tok999"}','hunter2abc'],
+   ['client_secret=cs123 OPENAI_API_KEY=key456 DB_PASSWORD=pw789','pw789'],
+   ['password="correct horse battery"','correct horse battery'],
+   ['Authorization: token mysecret123','mysecret123'],
+   ['Cookie: session=abc987xyz','abc987xyz'],
+   ['https://tokenonlyvalue123@example.com/path','tokenonlyvalue123'],
+   ['-----BEGIN '+'PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0','MIIEvQIBADANBgkqhkiG9w0']
+  ];
+  for(const [input,secret] of samples){
+   const out=redactSecrets(input);
+   assert.ok(!out.includes(secret),`Expected secret redacted in: ${input} -> ${out}`);
+  }
+
+  // Legacy unredacted task-failures.json entries are redacted on load
+  const legacyFailRoot=path.join(tmp,'legacy-failures');
+  writeJsonAtomic(path.join(legacyFailRoot,'.runtime','task-failures.json'),{
+   version:1,
+   entries:[{id:'old:1:failure',jobId:'old',request:'OPENAI_API_KEY=legacySecret123',error:'Cookie: session=oldCookie99'}]
+  });
+  const legacyMem=createFailureMemory(legacyFailRoot);
+  assert.ok(!legacyMem.entries()[0].request.includes('legacySecret123'));
+  assert.ok(!legacyMem.entries()[0].error.includes('oldCookie99'));
 
   // Legacy push.json without failures/retryAt loads cleanly
   const legacyDir=path.join(tmp,'legacy-push');
