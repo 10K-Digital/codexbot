@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import webpush from 'web-push';
+import {writeJsonAtomic,redactSecrets} from './lib.mjs';
 const FORBIDDEN_KEYS=new Set(['__proto__','constructor','prototype']);
 const MAX_READS=5000;
 const MIN_RETRY_MS=15000;
@@ -14,7 +15,7 @@ const MAX_AGENT_NAME_LEN=80;
 const MAX_CONVERSATION_LEN=160;
 function sanitizeText(value,maxLen){
  if(typeof value!=='string')return '';
- return value.replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,maxLen);
+ return redactSecrets(value).replace(/[\u0000-\u001f\u007f]+/g,' ').trim().slice(0,maxLen);
 }
 function parseRetryAfterMs(error,currentNow){
  const headers=error&&typeof error==='object'?error.headers:null;
@@ -55,7 +56,7 @@ export function createPush({directory,subject,state,send=webpush.sendNotificatio
  const effectiveTimeoutMs=Number.isFinite(sendTimeoutMs)&&sendTimeoutMs>0?Math.min(MAX_SEND_TIMEOUT_MS,Math.max(50,Math.floor(sendTimeoutMs))):DEFAULT_SEND_TIMEOUT_MS;
  const file=path.join(directory,'push.json');
  const data=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{vapid:webpush.generateVAPIDKeys(),subscriptions:[],reads:{}};
- const save=()=>{fs.writeFileSync(file+'.tmp',JSON.stringify(data),{mode:0o600});fs.chmodSync(file+'.tmp',0o600);fs.renameSync(file+'.tmp',file);};save();
+ const save=()=>writeJsonAtomic(file,data,{spaces:0});save();
  const options={vapidDetails:{subject,publicKey:data.vapid.publicKey,privateKey:data.vapid.privateKey},TTL:3600,timeout:effectiveTimeoutMs};
  function subscribe(subscription){if(!validSubscription(subscription))throw Error('Serviço de notificações não reconhecido.');const clean={endpoint:subscription.endpoint,keys:{p256dh:subscription.keys.p256dh,auth:subscription.keys.auth}};const id=createHash('sha256').update(clean.endpoint).digest('hex');let entry=data.subscriptions.find(s=>s.id===id);if(!entry){if(data.subscriptions.length>=30)throw Error('Limite de dispositivos atingido.');entry={id,subscription:clean,since:now(),sent:[]};data.subscriptions.push(entry);}else entry.subscription=clean;entry.language=supportedLanguages.includes(subscription.language)?subscription.language:'pt';save();return {id};}
  function remove(endpoint){if(typeof endpoint!=='string'||!endpoint)return;const before=data.subscriptions.length;data.subscriptions=data.subscriptions.filter(s=>s.subscription.endpoint!==endpoint);if(data.subscriptions.length!==before)save();}
@@ -86,7 +87,7 @@ export function createPush({directory,subject,state,send=webpush.sendNotificatio
   const sentSet=new Set(Array.isArray(entry.sent)?entry.sent:[]);
   const candidates=events.filter(e=>(e.type!=='reply'||e.time>=entry.since)&&!sentSet.has(e.id));
   for(const event of candidates.slice(-8)){
-   if(!data.subscriptions.some(s=>s.id===entry.id))break;
+   if(!data.subscriptions.includes(entry))break;
    if(sentSet.has(event.id))continue;
    const tr=(key,params)=>translate(key,entry.language||'pt',params);
    const rawName=agents.find(a=>a.id===event.agentId)?.name;
@@ -95,13 +96,13 @@ export function createPush({directory,subject,state,send=webpush.sendNotificatio
    const payload={title:event.type==='approval'?tr('Aprovação pendente'):event.type==='task'?tr('Tarefa pendente'):tr('{name} respondeu',{name}),body:event.type!=='reply'?tr('{name} precisa da sua revisão.',{name}):tr('Há uma resposta não lida na sua equipe.'),tag:event.type+':'+conversation,conversation,badge:events.length};
    try{
     await withTimeout(()=>send(entry.subscription,JSON.stringify(payload),options),effectiveTimeoutMs);
-    if(!data.subscriptions.some(s=>s.id===entry.id))break;
+    if(!data.subscriptions.includes(entry))break;
     sentSet.add(event.id);
     entry.sent.push(event.id);entry.sent=entry.sent.slice(-2000);entry.lastSuccess=new Date(now()).toISOString();delete entry.lastError;delete entry.retryAt;entry.failures=0;save();
    }catch(e){
     const currentNow=now();
     const statusCode=typeof e?.statusCode==='number'?e.statusCode:null;
-    const code=typeof e?.code==='string'?e.code:null;
+    const code=typeof e?.code==='string'?sanitizeText(e.code,64)||null:null;
     const timedOut=code==='PUSH_TIMEOUT';
     entry.lastError='Não foi possível entregar a notificação.';
     entry.failures=Math.min((entry.failures||0)+1,MAX_FAILURES);
@@ -111,8 +112,10 @@ export function createPush({directory,subject,state,send=webpush.sendNotificatio
     if(typeof onError==='function'){
      try{onError({deviceId:String(entry.id||'').slice(0,12),statusCode,code,timedOut,failures:entry.failures,retryAt:entry.retryAt});}catch{}
     }
-    if([404,410].includes(statusCode))remove(entry.subscription.endpoint);
-    else if(data.subscriptions.some(s=>s.id===entry.id))save();
+    if(data.subscriptions.includes(entry)){
+     if([404,410].includes(statusCode))remove(entry.subscription.endpoint);
+     else save();
+    }
     break;
    }
   }

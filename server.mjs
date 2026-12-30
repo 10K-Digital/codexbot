@@ -17,7 +17,7 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import readline from 'node:readline';
 import {randomBytes,randomUUID,createHash} from 'node:crypto';
-import {sameSecret,originAllowed,safeText,validCron,scheduleSlot,remoteAuthorized,recordTurnError,completeTurn,executionAvailable,writeJsonAtomic,openBoundedLog} from './lib.mjs';
+import {sameSecret,originAllowed,safeText,validCron,scheduleSlot,remoteAuthorized,recordTurnError,completeTurn,executionAvailable,writeJsonAtomic,openBoundedLog,redactSecrets} from './lib.mjs';
 
 import {virtualBrowser} from './virtual-browser.mjs';
 import {createPush} from './push.mjs';
@@ -44,7 +44,7 @@ state.attachments??={};state.channels??=[];
 const persist=()=>atomic(stateFile,state);
 persist();
 const browser=virtualBrowser(path.join(DATA,'browser-profile'));
-const push=createPush({directory:DATA,subject:SITE||'https://localhost',state,onError:({deviceId,statusCode,code,timedOut,failures})=>{console.warn(`Push delivery failed [device=${deviceId} status=${statusCode??'none'} code=${code??'none'} timeout=${timedOut} failures=${failures}]`);}});
+const push=createPush({directory:DATA,subject:SITE||'https://localhost',state,onError:({deviceId,statusCode,code,timedOut,failures})=>{console.warn(redactSecrets(`Push delivery failed [device=${deviceId} status=${statusCode??'none'} code=${code??'none'} timeout=${timedOut} failures=${failures}]`));}});
 const attachments=createAttachmentStore({directory:path.join(DATA,'uploads'),records:state.attachments,persist,frameOrigins:[SITE,REMOTE].filter(Boolean)});
 const byAgent=new Map(catalog.agents.map(a=>[a.id,a])),threads=new Map(),threadAgent=new Map(),running=new Map(),pending=new Map(),requests=new Map();
 let rpcSeq=0,child,ready=false,account=null,connectionError=null,connectionPromise=null,voiceResetPromise=Promise.resolve();
@@ -132,8 +132,9 @@ async function connect(){if(ready)return;if(connectionPromise)return connectionP
  connectionPromise=(async()=>{connectionError=null;
   const env={...process.env};delete env.OPENAI_API_KEY;delete env.CODEX_API_KEY;
   const bundled='/Applications/ChatGPT.app/Contents/Resources/codex';
-  child=spawn(process.env.EQUIPE_CODEX||(fs.existsSync(bundled)?bundled:'codex'),['app-server','--listen','stdio://'],{cwd:ROOT,env,stdio:['pipe','pipe','pipe']});
-  const log=openBoundedLog(path.join(DATA,'codex.log'));log.on('error',()=>{child.stderr.unpipe(log);child.stderr.resume();});child.stderr.pipe(log);
+  const log=openBoundedLog(path.join(DATA,'codex.log'));
+  try{child=spawn(process.env.EQUIPE_CODEX||(fs.existsSync(bundled)?bundled:'codex'),['app-server','--listen','stdio://'],{cwd:ROOT,env,stdio:['pipe','pipe','pipe']});}catch(e){log.destroy();throw e;}
+  log.on('error',()=>{child.stderr.unpipe(log);child.stderr.resume();});child.stderr.pipe(log);
   const executor=child;readline.createInterface({input:executor.stdout}).on('line',line=>{if(executor!==child)return;try{const x=JSON.parse(line);if(x.id!==undefined&&x.method)void handleRequest(x,executor).catch(e=>{connectionError=e.message;});else if(x.id!==undefined){const r=requests.get(x.id);if(r){clearTimeout(r.timer);requests.delete(x.id);x.error?r.reject(Error(x.error.message)):r.resolve(x.result);}}else handleEvent(x);}catch{}});
   child.on('error',e=>{connectionError=e.message;});
   child.on('exit',()=>{ready=false;voiceResetPromise=Promise.resolve(liveVoice.reset());threads.clear();threadAgent.clear();pending.clear();for(const r of requests.values()){clearTimeout(r.timer);r.reject(Error('Codex encerrou.'));}requests.clear();for(const j of running.values()){j.status='interrupted';j.finishedAt=timestamp();delete j.resumeQueued;j.error='Codex desconectou. Revise antes de repetir.';failureMemory.record(j,{terminal:true,event:'disconnect'});}for(const m of state.messages)if(m.streaming)m.streaming=false;running.clear();persist();});
