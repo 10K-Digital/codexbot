@@ -120,3 +120,101 @@ test('failed user navigation startup and lost-session interactions leave agents 
  h.ready();assert.equal((await h.browser.action({action:'navigate',url:'https://example.com'},'agent')).manual,false);
  assert.equal(h.children.length,2);h.browser.close();
 });
+
+test('attach handshake times out and closes hung sockets instead of deadlocking the queue',async()=>{
+ let closedSockets=0;
+ class HangingSocket extends EventTarget{
+  readyState=0;
+  close(){closedSockets++;this.readyState=3;}
+ }
+ const page={id:'page',type:'page',url:'about:blank',webSocketDebuggerUrl:'ws://127.0.0.1:9222/page'};
+ const children=[];
+ const browser=virtualBrowser('/test/isolated-profile',{
+  fileSystem:{existsSync:()=>true,mkdirSync:()=>{}},
+  Socket:HangingSocket,debugPort:async()=>9222,wait:async()=>{},connectTimeoutMs:25,
+  spawnProcess:()=>{const c=new EventEmitter();c.exitCode=null;c.signalCode=null;c.kill=()=>{c.killed=true;c.exitCode=0;c.emit('exit',0);};children.push(c);return c;},
+  fetchURL:async url=>url.endsWith('/json/version')?{ok:true,json:async()=>({webSocketDebuggerUrl:'ws://127.0.0.1:9222'})}:{ok:true,json:async()=>[page]},
+ });
+ await assert.rejects(browser.action({action:'open'}),/demorou para conectar/);
+ assert.equal(closedSockets,1);
+ browser.close();
+ assert.equal(children[0].killed,true);
+});
+
+test('close() rejects pending RPCs immediately and cancels an in-flight startup without leaking processes',async()=>{
+ const page={id:'page',type:'page',url:'about:blank',webSocketDebuggerUrl:'ws://127.0.0.1:9222/page'};
+ let releaseDebugPort;
+ const debugPortGate=new Promise(resolve=>{releaseDebugPort=resolve;});
+ const children=[];
+ const browserStarting=virtualBrowser('/test/isolated-profile',{
+  fileSystem:{existsSync:()=>true,mkdirSync:()=>{}},
+  debugPort:async()=>{await debugPortGate;return 9222;},
+  spawnProcess:()=>{const c=new EventEmitter();c.exitCode=null;c.signalCode=null;c.kill=()=>{c.killed=true;c.exitCode=0;c.emit('exit',0);};children.push(c);return c;},
+  fetchURL:async()=>({ok:true,json:async()=>[page]}),
+ });
+ const openPromise=browserStarting.action({action:'open'});
+ browserStarting.close();
+ releaseDebugPort();
+ await assert.rejects(openPromise,/encerrado/);
+ assert.equal(children.length,0);
+
+ let blockScreenshot=false;
+ class StallingSocket extends EventTarget{
+  readyState=1;
+  constructor(){super();queueMicrotask(()=>this.dispatchEvent(new Event('open')));}
+  send(raw){
+   const {id,method}=JSON.parse(raw);
+   if(method==='Page.captureScreenshot'&&blockScreenshot)return;
+   const result=method==='Page.getFrameTree'?{frameTree:{frame:{url:page.url}}}:{data:'img'};
+   queueMicrotask(()=>this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({id,result})})));
+  }
+  close(){this.readyState=3;}
+ }
+ const browserPending=virtualBrowser('/test/isolated-profile',{
+  fileSystem:{existsSync:()=>true,mkdirSync:()=>{}},
+  Socket:StallingSocket,debugPort:async()=>9222,wait:async()=>{},rpcTimeoutMs:60000,
+  spawnProcess:()=>{const c=new EventEmitter();c.exitCode=null;c.signalCode=null;c.kill=()=>{c.killed=true;c.exitCode=0;c.emit('exit',0);};return c;},
+  fetchURL:async url=>url.endsWith('/json/version')?{ok:true,json:async()=>({webSocketDebuggerUrl:'ws://127.0.0.1:9222'})}:{ok:true,json:async()=>[page]},
+ });
+ await browserPending.action({action:'open'});
+ blockScreenshot=true;
+ const shot=browserPending.action({action:'screenshot'});
+ await new Promise(resolve=>setTimeout(resolve,10));
+ browserPending.close();
+ await assert.rejects(shot,/encerrado/);
+});
+
+test('overlapping screenshot polls coalesce into one capture and reset after state-changing actions',async()=>{
+ const h=harness();
+ await h.browser.action({action:'open'});
+ const before=h.calls.filter(c=>c.method==='Page.captureScreenshot').length;
+ const shots=await Promise.all([
+  h.browser.action({action:'screenshot'}),
+  h.browser.action({action:'screenshot'}),
+  h.browser.action({action:'screenshot'}),
+ ]);
+ assert.equal(shots.length,3);
+ assert.equal(shots[0].image,shots[1].image);
+ assert.equal(h.calls.filter(c=>c.method==='Page.captureScreenshot').length-before,1);
+
+ const first=h.browser.action({action:'screenshot'});
+ const click=h.browser.action({action:'click',x:10,y:10});
+ const second=h.browser.action({action:'screenshot'});
+ await Promise.all([first,click,second]);
+ assert.equal(h.calls.filter(c=>c.method==='Page.captureScreenshot').length-before,3);
+ h.browser.close();
+});
+
+test('concurrent open coalescing isolates actors so agents cannot bypass manual control',async()=>{
+ const h=harness();
+ await h.browser.action({action:'open'});
+ await h.browser.action({action:'takeover'});
+ const [userOpen,agentOpen]=await Promise.allSettled([
+  h.browser.action({action:'open'},'user'),
+  h.browser.action({action:'open'},'agent'),
+ ]);
+ assert.equal(userOpen.status,'fulfilled');
+ assert.equal(agentOpen.status,'rejected');
+ assert.match(agentOpen.reason.message,/usuário está controlando/);
+ h.browser.close();
+});
