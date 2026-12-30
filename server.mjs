@@ -1,6 +1,7 @@
 import {createRecovery} from './recovery.mjs';
 import {createPublicAccess} from './public-access.mjs';
 import {previewMessageFile} from './file-preview.mjs';
+import {collectWorkspaceChanges} from './change-review.mjs';
 import {createRoutines,routineTools} from './routines.mjs';
 import {chooseRoute,retryDecision,createFailureMemory,outcomeTool,MAX_ATTEMPTS} from './routing.mjs';
 import {contextWindow,searchHistory,createMessageThreads,historyTool} from './context.mjs';
@@ -288,6 +289,7 @@ const server=http.createServer(async(req,res)=>{
    if(fileRoute&&['GET','HEAD'].includes(req.method))return attachments.serve(req,res,fileRoute[1]);
    if(req.method==='GET'&&url.pathname==='/api/state'){if(!remoteOK)res.setHeader('Set-Cookie',`equipe_files=${TOKEN}; HttpOnly; SameSite=Strict; Path=/api/files; Max-Age=3600`);return send(200,snapshot());}
    if(req.method==='POST'&&url.pathname==='/api/file-preview'){const b=await body(req),m=state.messages.find(m=>m.id===b.messageId);if(!m||!byAgent.has(m.agentId)||state.jobs.find(j=>j.id===m.jobId)?.a2a)throw Error('Mensagem não encontrada.');return send(200,await previewMessageFile({message:m,target:b.target,workspace:workspace({agentId:m.agentId,conversationId:m.conversationId})}));}
+   if(req.method==='GET'&&url.pathname==='/api/changes'){const id=url.searchParams.get('conversationId');const th=messageThreads.get(id);const isChannel=state.channels.some(c=>'channel:'+c.id===id)||(th&&th.baseConversationId?.startsWith('channel:'));if(!byAgent.has(id)&&!th&&!isChannel)throw Error('Conversa desconhecida.');if(isChannel)return send(200,{supported:false,reason:'channel',workspaceExists:false,mode:'empty',files:[],summary:{totalFiles:0,totalHunks:0,additions:0,deletions:0,referencedFiles:0},truncated:false});const agentId=th?(th.agentId||th.baseConversationId):id;if(!byAgent.has(agentId))throw Error('Conversa desconhecida.');const list=state.messages.filter(m=>(m.conversationId||m.agentId)===id&&!state.jobs.find(j=>j.id===m.jobId)?.a2a);return send(200,await collectWorkspaceChanges({workspace:workspace({agentId,conversationId:id}),messages:list}));}
    if(req.method==='GET'&&url.pathname==='/api/messages'){const id=url.searchParams.get('conversationId');if(!byAgent.has(id)&&!messageThreads.get(id)&&!state.channels.some(c=>'channel:'+c.id===id))throw Error('Conversa desconhecida.');let list=state.messages.filter(m=>(m.conversationId||m.agentId)===id&&!state.jobs.find(j=>j.id===m.jobId)?.a2a);const before=url.searchParams.get('before');if(before){const i=list.findIndex(m=>m.id===before);if(i<0)throw Error('Cursor inválido.');list=list.slice(0,i);}return send(200,{messages:list.slice(-50),hasMore:list.length>50});}
    if(req.method==='GET'&&url.pathname==='/api/feedback')return send(200,feedback.publicState());
    if(req.method==='GET'&&url.pathname==='/api/feedback/suggestion')return send(200,feedback.detail(url.searchParams.get('id')));
