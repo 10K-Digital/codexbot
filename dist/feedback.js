@@ -57,17 +57,20 @@ export function setupFeedback({api,el,button,iconButton,openDialog,toast,refresh
    ratingWrap.append(b);
   }
 
+  const dirty=new Set();
   const titleInput=el('input',{type:'text',maxlength:'160',placeholder:t('Resumo curto (opcional)'),'aria-label':t('Título do feedback')});
   titleInput.value='';
+  titleInput.addEventListener('input',()=>dirty.add('title'));
 
   const commentInput=el('textarea',{rows:'4',maxlength:'4000','aria-label':t('Comentário do feedback'),placeholder:t('Descreva o que aconteceu, o que manter ou o que melhorar...')});
   commentInput.value=savedRating?.comment||'';
+  commentInput.addEventListener('input',()=>dirty.add('comment'));
 
   const metaGrid=el('div',{class:'feedback-meta-grid'});
-  const prioritySel=makeSelect(Object.entries(PRIORITY_LABELS),rating===-1?'medium':'low','Prioridade');
-  const categorySel=makeSelect(Object.entries(CATEGORY_LABELS),'quality','Categoria');
+  const prioritySel=makeSelect(Object.entries(PRIORITY_LABELS),rating===-1?'medium':'low','Prioridade',()=>dirty.add('priority'));
+  const categorySel=makeSelect(Object.entries(CATEGORY_LABELS),'quality','Categoria',()=>dirty.add('category'));
   const groupOptions=[['','Sem grupo'],...groups.map(g=>[g.id,g.name])];
-  const groupSel=makeSelect(groupOptions,'','Grupo');
+  const groupSel=makeSelect(groupOptions,'','Grupo',()=>dirty.add('groupId'));
   const wrapField=(lbl,ctrl)=>{const l=el('label',{class:'feedback-field'});l.append(el('span',{},t(lbl)),ctrl);return l;};
   metaGrid.append(wrapField('Prioridade',prioritySel),wrapField('Categoria',categorySel),wrapField('Grupo',groupSel));
 
@@ -83,7 +86,7 @@ export function setupFeedback({api,el,button,iconButton,openDialog,toast,refresh
   const previewBody=el('pre',{class:'feedback-preview-text'},t('Carregando contexto...'));
   previewSection.append(previewHeader,previewBody);
 
-  includeContext.addEventListener('change',()=>{previewSection.hidden=!includeContext.checked;});
+  includeContext.addEventListener('change',()=>{dirty.add('includeContext');previewSection.hidden=!includeContext.checked;});
 
   const actionsRow=el('div',{class:'feedback-actions-row'});
   const saveBtn=button(t('Salvar feedback'),async()=>{
@@ -129,16 +132,19 @@ export function setupFeedback({api,el,button,iconButton,openDialog,toast,refresh
   openDialog(messageId?t('Feedback da resposta'):t('Registrar feedback da conversa'),box);
   commentInput.focus();
 
+  if(savedRating)saveBtn.disabled=true;
   void api('feedback/preview',messageId?{messageId}:{conversationId:targetConv})
    .then(res=>{
     if(res.existing){
-     if(!titleInput.value&&res.existing.title)titleInput.value=res.existing.title;
-     if(!commentInput.value&&res.existing.comment)commentInput.value=res.existing.comment;
-     if(res.existing.priority)prioritySel.value=res.existing.priority;
-     if(res.existing.category)categorySel.value=res.existing.category;
-     if(res.existing.groupId)groupSel.value=res.existing.groupId;
-     includeContext.checked=res.existing.includeContext!==false;
-     previewSection.hidden=!includeContext.checked;
+     if(!dirty.has('title')&&res.existing.title)titleInput.value=res.existing.title;
+     if(!dirty.has('comment')&&res.existing.comment)commentInput.value=res.existing.comment;
+     if(!dirty.has('priority')&&res.existing.priority)prioritySel.value=res.existing.priority;
+     if(!dirty.has('category')&&res.existing.category)categorySel.value=res.existing.category;
+     if(!dirty.has('groupId')&&res.existing.groupId)groupSel.value=res.existing.groupId;
+     if(!dirty.has('includeContext')){
+      includeContext.checked=res.existing.includeContext!==false;
+      previewSection.hidden=!includeContext.checked;
+     }
     }
     const count=res.redactionCount||0;
     previewBadge.textContent=count>0?t('{count} dado(s) sensível(is) removido(s)',{count}):t('Nenhum dado sensível detectado');
@@ -147,7 +153,8 @@ export function setupFeedback({api,el,button,iconButton,openDialog,toast,refresh
    .catch(e=>{
     previewBadge.textContent=t('Prévia indisponível');
     previewBody.textContent=e.message||t('Não foi possível carregar a prévia do contexto.');
-   });
+   })
+   .finally(()=>{saveBtn.disabled=false;});
  }
 
  function actions(m){

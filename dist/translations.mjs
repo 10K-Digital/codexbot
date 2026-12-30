@@ -1572,5 +1572,6 @@ Object.assign(messages,{
   "Resumo copiado para a área de transferência.":{"en":"Summary copied to clipboard.","es":"Resumen copiado al portapapeles."},
   "Baixar arquivo":{"en":"Download file","es":"Descargar archivo"},
   "Resumo baixado localmente.":{"en":"Summary downloaded locally.","es":"Resumen descargado localmente."},
-  "Não foi possível gerar o resumo.":{"en":"Could not generate summary.","es":"No se pudo generar el resumen."}
+  "Não foi possível gerar o resumo.":{"en":"Could not generate summary.","es":"No se pudo generar el resumen."},
+  "Tentar novamente":{"en":"Try again","es":"Intentar de nuevo"}
 });

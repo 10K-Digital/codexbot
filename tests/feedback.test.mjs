@@ -145,3 +145,27 @@ test('publicState stays lightweight, includeContext toggle clears context, and c
  assert.equal(cleared.includeContext,false);
  assert.equal(cleared.contextPreview,'');
 });
+
+test('redaction is linear on 200k chars and covers AWS/PASS/Amex/URL-@/escaped JSON without double-redacting',()=>{
+ const big='A'.repeat(200000);
+ const t0=Date.now();
+ const rBig=redactSensitiveText(big);
+ assert.ok(Date.now()-t0<200,'redaction took too long on 200k chars');
+ assert.equal(rBig.redactions,0);
+
+ const extra=[
+  ['AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',/wJalrXUtnFEMI/],
+  ['DB_PASS=my_db_pass_123',/my_db_pass_123/],
+  ['redis://default:p@ssw0rd@db.internal:6379',/ssw0rd/],
+  ['{\\"password\\":\\"escapedSecret123\\"}',/escapedSecret123/],
+  ['Amex 3782 822463 10005',/822463/],
+ ];
+ for(const [input,forbidden] of extra){
+  const r=redactSensitiveText(input);
+  assert.ok(r.redactions>=1,'expected redaction for: '+input);
+  assert.doesNotMatch(r.text,forbidden);
+ }
+
+ const single=redactSensitiveText('OPENAI_API_KEY=sk-1234567890abcdefghijklmnop');
+ assert.doesNotMatch(single.text,/\]\]/);
+});
