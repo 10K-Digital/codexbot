@@ -62,22 +62,27 @@ export function createChangeReviewController({
   countBadge.textContent=count?String(count):'';
  }
 
+ function syncConversation(conversationId){
+  if(!conversationId||currentConversation===conversationId)return;
+  currentConversation=conversationId;
+  store=createReviewStore(storage,conversationId);
+  activeFilePath=null;
+  activeHunkId=null;
+  activeFilter='all';
+  openCommentKey=null;
+  editingCommentId=null;
+  draftCommentText='';
+  payload=null;
+  errorMessage='';
+  loading=false;
+  requestVersion++;
+  updateBadge();
+ }
+
  async function load(conversationId,{force=false}={}){
   if(!conversationId)return;
   const changed=currentConversation!==conversationId;
-  if(changed){
-   currentConversation=conversationId;
-   store=createReviewStore(storage,conversationId);
-   activeFilePath=null;
-   activeHunkId=null;
-   activeFilter='all';
-   openCommentKey=null;
-   editingCommentId=null;
-   draftCommentText='';
-   payload=null;
-   errorMessage='';
-   updateBadge();
-  }
+  if(changed)syncConversation(conversationId);
   if(!force&&!changed&&(payload||loading||errorMessage)){
    return;
   }
@@ -507,6 +512,7 @@ export function createChangeReviewController({
  }
 
  return {
+  syncConversation,
   load,
   render,
   stepHunk,

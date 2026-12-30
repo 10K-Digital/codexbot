@@ -185,48 +185,7 @@ async function safeReadWorkspaceFile(baseReal,relativePath,maxBytes,pathOpts={})
  }
 }
 
-async function collectGitNeutralizationFlags(cwd){
- const flags=[
-  '-c','core.fsmonitor=false',
-  '-c','core.hooksPath=/dev/null',
-  '-c','core.sshCommand=/bin/false',
-  '-c','core.pager=cat',
-  '-c','diff.external=',
-  '-c','diff.textconv=',
-  '-c','filter.lfs.clean=',
-  '-c','filter.lfs.smudge=',
-  '-c','filter.lfs.process='
- ];
- try{
-  const configPath=path.join(cwd,'.git','config');
-  const handle=await fs.open(configPath,constants.O_RDONLY|constants.O_NOFOLLOW);
-  try{
-   const stat=await handle.stat();
-   if(stat.isFile()&&stat.size<=64*1024){
-    const text=await handle.readFile({encoding:'utf8'});
-    const filterNames=new Set();
-    const diffNames=new Set();
-    for(const m of text.matchAll(/^\s*\[(filter|diff)\s+"([^"\r\n]+)"\]/gim)){
-     const kind=m[1].toLowerCase();
-     const name=m[2];
-     if(kind==='filter')filterNames.add(name);
-     else if(kind==='diff')diffNames.add(name);
-    }
-    for(const name of filterNames){
-     flags.push('-c',`filter.${name}.clean=`,'-c',`filter.${name}.smudge=`,'-c',`filter.${name}.process=`);
-    }
-    for(const name of diffNames){
-     flags.push('-c',`diff.${name}.textconv=`,'-c',`diff.${name}.command=`);
-    }
-   }
-  }finally{
-   await handle.close().catch(()=>{});
-  }
- }catch{}
- return flags;
-}
-
-async function runGit(cwd,args,extraFlags=[]){
+function buildGitEnv(cwd,configOverrides=[]){
  const env={
   ...process.env,
   GIT_CEILING_DIRECTORIES:path.dirname(cwd),
@@ -234,11 +193,57 @@ async function runGit(cwd,args,extraFlags=[]){
   GIT_CONFIG_GLOBAL:'/dev/null',
   GIT_ATTR_NOSYSTEM:'1',
   GIT_OPTIONAL_LOCKS:'0',
+  GIT_NO_LAZY_FETCH:'1',
   GIT_TERMINAL_PROMPT:'0'
  };
- const {stdout}=await execFileAsync('git',['--literal-pathspecs',...extraFlags,...args],{
+ if(configOverrides.length){
+  env.GIT_CONFIG_COUNT=String(configOverrides.length);
+  for(let i=0;i<configOverrides.length;i++){
+   env[`GIT_CONFIG_KEY_${i}`]=configOverrides[i][0];
+   env[`GIT_CONFIG_VALUE_${i}`]=configOverrides[i][1];
+  }
+ }
+ return env;
+}
+
+const BASE_GIT_OVERRIDES=[
+ ['core.fsmonitor','false'],
+ ['core.hooksPath','/dev/null'],
+ ['core.sshCommand','/bin/false'],
+ ['core.pager','cat'],
+ ['diff.external',''],
+ ['diff.textconv','']
+];
+
+async function collectGitConfigOverrides(cwd){
+ const overrides=[...BASE_GIT_OVERRIDES];
+ const seen=new Set(overrides.map(([k])=>k.toLowerCase()));
+ const {stdout}=await execFileAsync('git',['config','--list','--includes','-z'],{
   cwd,
-  env,
+  env:buildGitEnv(cwd,BASE_GIT_OVERRIDES),
+  timeout:GIT_TIMEOUT_MS,
+  maxBuffer:GIT_MAX_BUFFER,
+  encoding:'utf8'
+ });
+ for(const entry of stdout.split('\0')){
+  if(!entry)continue;
+  const nl=entry.indexOf('\n');
+  const key=nl>=0?entry.slice(0,nl):entry;
+  if(!key)continue;
+  const lower=key.toLowerCase();
+  if(seen.has(lower))continue;
+  if(/^filter\..+\.(?:clean|smudge|process)$/.test(lower)||/^diff\..+\.(?:textconv|command)$/.test(lower)){
+   seen.add(lower);
+   overrides.push([key,'']);
+  }
+ }
+ return overrides;
+}
+
+async function runGit(cwd,args,configOverrides=BASE_GIT_OVERRIDES){
+ const {stdout}=await execFileAsync('git',['--literal-pathspecs',...args],{
+  cwd,
+  env:buildGitEnv(cwd,configOverrides),
   timeout:GIT_TIMEOUT_MS,
   maxBuffer:GIT_MAX_BUFFER,
   encoding:'utf8'
@@ -330,11 +335,19 @@ export async function collectWorkspaceChanges({
  const files=[];
  let truncated=false;
 
+ let gitOverrides=null;
  if(gitRoot){
-  const gitFlags=await collectGitNeutralizationFlags(baseReal);
+  try{
+   gitOverrides=await collectGitConfigOverrides(baseReal);
+  }catch{
+   gitOverrides=null;
+  }
+ }
+
+ if(gitRoot&&gitOverrides){
   let statusOut='';
   try{
-   statusOut=await runGit(baseReal,['status','--porcelain=v1','-z','--untracked-files=all'],gitFlags);
+   statusOut=await runGit(baseReal,['status','--porcelain=v1','-z','--untracked-files=all','--ignore-submodules=all'],gitOverrides);
   }catch{
    statusOut='';
   }
@@ -344,7 +357,7 @@ export async function collectWorkspaceChanges({
 
   let hasHead=true;
   try{
-   await runGit(baseReal,['rev-parse','--verify','HEAD'],gitFlags);
+   await runGit(baseReal,['rev-parse','--verify','HEAD'],gitOverrides);
   }catch{
    hasHead=false;
   }
@@ -388,9 +401,9 @@ export async function collectWorkspaceChanges({
    let diffText='';
    try{
     const args=hasHead
-     ? ['diff','HEAD','--no-ext-diff','--no-textconv','--no-color','-U3','--',entry.path]
-     : ['diff','--cached','--no-ext-diff','--no-textconv','--no-color','-U3','--',entry.path];
-    diffText=await runGit(baseReal,args,gitFlags);
+     ? ['diff','HEAD','--no-ext-diff','--no-textconv','--ignore-submodules=all','--no-color','-U3','--',entry.path]
+     : ['diff','--cached','--no-ext-diff','--no-textconv','--ignore-submodules=all','--no-color','-U3','--',entry.path];
+    diffText=await runGit(baseReal,args,gitOverrides);
    }catch{
     diffText='';
    }
@@ -478,7 +491,7 @@ export async function collectWorkspaceChanges({
  return {
   supported:true,
   workspaceExists:true,
-  mode:gitRoot?'git':(files.length?'workspace':'empty'),
+  mode:(gitRoot&&gitOverrides)?'git':(files.length?'workspace':'empty'),
   files,
   summary,
   truncated
