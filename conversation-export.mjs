@@ -18,10 +18,10 @@ const SECRET_PATTERNS = [
   /(?<![A-Za-z0-9_-])(AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])((?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
-  // URL credentials: empty username (never host:port), non-HTTP(S) schemes, and HTTP(S) with port guard
-  /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{1,15}:\/\/):([^\s/]+)@/gi,
-  /(?<![a-z0-9+.-])((?!https?:\/\/)[a-z][a-z0-9+.-]{1,15}:\/\/)([^\s:@/?#\[]{1,128}):([^\s/]+)@/gi,
-  /(?<![a-z0-9+.-])(https?:\/\/)([^\s:@/?#\[]{1,128}):(?!\d{1,5}[?#])([^\s/]+)@/gi,
+  // URL credentials: empty username (never host:port), non-HTTP(S)/WS(S) schemes, and HTTP(S)/WS(S) with port guard
+  /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{1,63}:\/\/):([^\s/]+)@/gi,
+  /(?<![a-z0-9+.-])((?!(?:https?|wss?):\/\/)[a-z][a-z0-9+.-]{1,63}:\/\/)(?!\[)([^\s:@/?#]{1,128}):([^\s/]+)@/gi,
+  /(?<![a-z0-9+.-])((?:https?|wss?):\/\/)(?!\[)([^\s:@/?#]{1,128}):(?!\d{1,5}[?#])([^\s/]+)@/gi,
   /(#device=)([a-f0-9]{32,})/gi,
   /(equipe_files=)([^;\s]+)/gi,
   // JSON / quoted key-value pairs with double-quoted values (handles escaped quotes in linear time)
