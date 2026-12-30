@@ -180,7 +180,7 @@ export function createA2A({catalog,state,enqueue,persist,cancel,answerInput,pend
  function acquireStreamSlot(principal){
   const principalCount=streamsByPrincipal.get(principal.id)||0;
   if(activeStreams>=cfg.maxConcurrentStreams||principalCount>=cfg.maxStreamsPerPrincipal){
-   throw new A2AError(-32006,'Limite de streams simultâneos atingido.');
+   throw new A2AError(-32099,'Limite de streams simultâneos atingido.');
   }
   activeStreams++;
   streamsByPrincipal.set(principal.id,principalCount+1);

@@ -65,9 +65,9 @@ export function createBuzzAcp({
     if(settled)return;
     settled=true;
     clearTimeout(timer);
-    if(killTimer)clearTimeout(killTimer);
     if(err)reject(err);else resolve();
    };
+   const clearKill=()=>{if(killTimer){clearTimeout(killTimer);killTimer=null;}};
    const timer=setTimeout(()=>{
     try{child.kill('SIGTERM');}catch{}
     killTimer=setTimeout(()=>{try{child.kill('SIGKILL');}catch{}},cfg.killGraceMs);
@@ -76,8 +76,8 @@ export function createBuzzAcp({
    },cfg.publishTimeoutMs);
    child.stdin?.on?.('error',()=>{});
    child.stderr?.on('data',c=>{if(error.length<cfg.maxStderrBytes)error+=String(c).slice(0,cfg.maxStderrBytes-error.length);});
-   child.on('error',err=>finish(err));
-   child.on('exit',code=>finish(code===0?null:Error('Não foi possível publicar a resposta no Buzz.')));
+   child.on('error',err=>{clearKill();finish(err);});
+   child.on('exit',code=>{clearKill();finish(code===0?null:Error('Não foi possível publicar a resposta no Buzz.'));});
    child.stdin?.end(text);
   });
  }
@@ -143,6 +143,7 @@ export function createBuzzAcp({
    if(timedOut){
     const pendingMsg=`A tarefa ${s.taskId} continua em execução no executor.`;
     output({jsonrpc:'2.0',method:'session/update',params:{sessionId:p.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:pendingMsg}}}});
+    if(!s.cancelled)await publish(destination,pendingMsg);
     return {stopReason:'end_turn'};
    }
    const answer=task.artifacts?.flatMap(a=>Array.isArray(a?.parts)?a.parts.map(pt=>pt?.text||''):[]).join('\n\n')||task.status?.message?.parts?.map(pt=>pt?.text||'').join('\n')||'Tarefa encerrada.';

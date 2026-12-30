@@ -243,7 +243,7 @@ test('a2a: stream enforces concurrency limits and cleans up on close/timeout', a
   await new Promise(r => setTimeout(r, 10));
 
   const res2 = await callRpc({ jsonrpc: '2.0', id: 2, method: 'SubscribeToTask', params: { id: 'job-stream' } });
-  assert.equal(res2.json.error.code, -32006);
+  assert.equal(res2.json.error.code, -32099);
 
   // SendStreamingMessage checks stream capacity BEFORE enqueueing work (L2)
   const jobsBefore = state.jobs.length;
@@ -253,7 +253,7 @@ test('a2a: stream enforces concurrency limits and cleans up on close/timeout', a
     method: 'SendStreamingMessage',
     params: { message: { messageId: 'm-stream-over', role: 'ROLE_USER', parts: [{ text: 'oi' }] } }
   });
-  assert.equal(resSendStream.json.error.code, -32006);
+  assert.equal(resSendStream.json.error.code, -32099);
   assert.equal(state.jobs.length, jobsBefore);
 
   res1.close();
@@ -400,7 +400,7 @@ test('buzz-acp: handles non-JSON executor response and publish child timeout', a
     /Resposta inválida do executor/
   );
 
-  let killed = false;
+  const signals = [];
   const acpSlowPublish = createBuzzAcp({
     readToken: () => 'fake-token',
     env: { BUZZ_RELAY_URL: 'https://relay.invalid', BUZZ_PRIVATE_KEY: 'synthetic' },
@@ -420,10 +420,10 @@ test('buzz-acp: handles non-JSON executor response and publish child timeout', a
       const child = new EventEmitter();
       child.stderr = new EventEmitter();
       child.stdin = { end() {} };
-      child.kill = () => { killed = true; };
+      child.kill = sig => { signals.push(sig); };
       return child;
     },
-    limits: { publishTimeoutMs: 30 }
+    limits: { publishTimeoutMs: 25, killGraceMs: 25 }
   });
   const s2 = await acpSlowPublish.handle({ method: 'session/new' });
   await assert.rejects(
@@ -436,5 +436,6 @@ test('buzz-acp: handles non-JSON executor response and publish child timeout', a
     }),
     /Tempo limite ao publicar/
   );
-  assert.equal(killed, true);
+  await new Promise(r => setTimeout(r, 40));
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
 });
