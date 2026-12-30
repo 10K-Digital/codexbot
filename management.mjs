@@ -42,12 +42,26 @@ export function management({catalog,state,root,persist,byAgent,resetAgent}){
   byAgent.delete(id);reconcileDeletedAgents();return {ok:true};
  }
  reconcileDeletedAgents();
+ const MAX_SKILL_FILE_BYTES=512*1024;
+ function writeTextAtomic(file,content){
+  const tmp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+  try{fs.writeFileSync(tmp,content,{mode:0o600,flag:'wx'});fs.chmodSync(tmp,0o600);fs.renameSync(tmp,file);}
+  catch(e){fs.rmSync(tmp,{force:true});throw e;}
+ }
  function skill(b,internal=false){const name=text(b.name,120),description=text(b.description,1200),instructions=text(b.instructions,100000);const existing=b.id?catalog.skills.find(s=>s.id===b.id):null;if(b.id&&!existing)throw Error('Skill não encontrada.');
  const id=existing?.id||slug(name)||'skill-'+randomUUID().slice(0,8);if(!existing&&catalog.skills.some(s=>s.id===id))throw Error('Já existe uma skill com esse nome.');
  if(!internal&&(isNativeSkill(existing)||nativeIds.has(id)||b.native===true))throw Error('As instruções de skills nativas são gerenciadas pelo sistema.');
  const dir=path.join(root,'.private/skills',id);fs.mkdirSync(dir,{recursive:true,mode:0o700});const target=path.join(dir,'SKILL.md');
- if(fs.existsSync(target)){const backup=path.join(root,'.runtime/skill-history');fs.mkdirSync(backup,{recursive:true,mode:0o700});fs.copyFileSync(target,path.join(backup,id+'-'+Date.now()+'.md'));}
- fs.writeFileSync(target,instructions,{mode:0o600});if(!fs.existsSync(path.join(dir,'source.md')))fs.writeFileSync(path.join(dir,'source.md'),instructions,{mode:0o600});
+ let targetStat=null;try{targetStat=fs.lstatSync(target);}catch(e){if(e?.code!=='ENOENT')throw e;}
+ if(targetStat){
+  if(!targetStat.isFile())throw Error('Arquivo de skill inválido.');
+  const backup=path.join(root,'.runtime/skill-history');fs.mkdirSync(backup,{recursive:true,mode:0o700});
+  const backupFile=path.join(backup,`${id}-${Date.now()}-${randomUUID().slice(0,8)}.md`);
+  fs.copyFileSync(target,backupFile,fs.constants.COPYFILE_EXCL);fs.chmodSync(backupFile,0o600);
+ }
+ writeTextAtomic(target,instructions);
+ const sourcePath=path.join(dir,'source.md');
+ if(!fs.existsSync(sourcePath))writeTextAtomic(sourcePath,instructions);
  const s={...existing,id,name,description,path:target,...(internal?{native:true}:{})};if(existing)Object.assign(existing,s);else catalog.skills.push(s);save();return publicSkill(s);
  }
  function deleteSkill({id}){
@@ -55,7 +69,8 @@ export function management({catalog,state,root,persist,byAgent,resetAgent}){
   if(isNativeSkill(skill))throw Error('Skills nativas são gerenciadas pelo sistema e não podem ser excluídas.');
   const affected=catalog.agents.filter(a=>a.skills?.includes(id));
   const archive=path.join(root,'.runtime/deleted-skills');fs.mkdirSync(archive,{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(archive,randomUUID()+'.json'),JSON.stringify({skill,agentIds:affected.map(a=>a.id),instructions:skill.path&&fs.existsSync(skill.path)?fs.readFileSync(skill.path,'utf8'):null,deletedAt:new Date().toISOString()},null,2),{mode:0o600});
+  let archivedInstructions=null;if(skill.path){try{archivedInstructions=readTextFile(skill.path,'');}catch{archivedInstructions=null;}}
+  fs.writeFileSync(path.join(archive,randomUUID()+'.json'),JSON.stringify({skill,agentIds:affected.map(a=>a.id),instructions:archivedInstructions,deletedAt:new Date().toISOString()},null,2),{mode:0o600});
   const previousSkills=catalog.skills,previousAgentSkills=affected.map(a=>[a,a.skills]);
   catalog.skills=catalog.skills.filter(s=>s.id!==id);for(const a of affected)a.skills=a.skills.filter(s=>s!==id);
   try{save();}catch(e){catalog.skills=previousSkills;for(const [a,skills] of previousAgentSkills)a.skills=skills;throw e;}
@@ -63,7 +78,7 @@ export function management({catalog,state,root,persist,byAgent,resetAgent}){
  }
  function channel(b){const name=text(b.name,80),members=[...new Set(b.members||[])];if(!members.length||members.length>20||members.some(id=>!byAgent.has(id)))throw Error('Selecione entre 1 e 20 agentes válidos.');const existing=b.id?state.channels.find(c=>c.id===b.id):null;if(b.id&&!existing)throw Error('Canal não encontrado.');const c={id:existing?.id||randomUUID(),name,description:String(b.description||'').slice(0,2000),members};if(existing)Object.assign(existing,c);else state.channels.push(c);persist();return c;
  }
- function readTextFile(file,message){if(!file)throw Error(message);try{return fs.readFileSync(file,'utf8');}catch{throw Error(message);}}
+ function readTextFile(file,message){if(!file||typeof file!=='string')throw Error(message);try{const stat=fs.lstatSync(file);if(!stat.isFile()||stat.size>MAX_SKILL_FILE_BYTES)throw Error(message);return fs.readFileSync(file,'utf8');}catch{throw Error(message);}}
  function migrateImportedSkills(){let count=0;for(const s of [...catalog.skills]){if(isNativeSkill(s))continue;let instructions;try{instructions=readTextFile(s.path,'As instruções da skill não estão disponíveis.');}catch{continue;}if(!isImportedWrapper(instructions))continue;let source;try{source=readTextFile(path.join(path.dirname(s.path),'source.md'),'A referência completa da skill importada não está disponível.');}catch{continue;}skill({...s,instructions:inlineImportedInstructions(instructions,source)});count++;}return count;}
  function readSkill(id){const s=catalog.skills.find(s=>s.id===id);if(!s)throw Error('Skill não encontrada.');if(isNativeSkill(s))throw Error('As instruções de skills nativas são gerenciadas pelo sistema.');const instructions=readTextFile(s.path,'As instruções da skill não estão disponíveis.');return {...publicSkill(s),instructions:isImportedWrapper(instructions)?inlineImportedInstructions(instructions,readTextFile(path.join(path.dirname(s.path),'source.md'),'A referência completa da skill importada não está disponível.')):instructions};}
  function installNativeSkill(b){const id=b.id||slug(b.name);if(!nativeIds.has(id))throw Error('Skill nativa desconhecida.');return skill(b,true);}
