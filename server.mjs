@@ -292,7 +292,7 @@ const server=http.createServer(async(req,res)=>{
    if(req.method==='GET'&&url.pathname==='/api/feedback')return send(200,feedback.publicState());
    if(req.method==='GET'&&url.pathname==='/api/feedback/suggestion')return send(200,feedback.detail(url.searchParams.get('id')));
    if(req.method==='GET'&&url.pathname==='/api/voice/status')return send(200,voice.status());
-   if(req.method==='POST'&&url.pathname==='/api/voice/transcribe')return send(200,await voice.transcribe(req,url.searchParams.get('lang')));
+   if(req.method==='POST'&&url.pathname==='/api/voice/transcribe'){const abort=new AbortController(),onClose=()=>{if(!res.writableEnded)abort.abort();};res.once('close',onClose);try{const result=await voice.transcribe(req,url.searchParams.get('lang'),{signal:abort.signal});if(res.writableEnded||res.destroyed)return;return send(200,result);}finally{res.off('close',onClose);}}
    if(req.method==='POST'&&url.pathname==='/api/uploads')return send(201,await attachments.upload(req,url.searchParams.get('name')));
    if(req.method==='GET'&&url.pathname==='/api/push/config')return send(200,{publicKey:push.publicKey,...push.status()});
    if(req.method==='GET'&&url.pathname==='/api/skill'){const s=catalog.skills.find(s=>s.id===url.searchParams.get('id'));if(!s)return send(404,{error:'Skill não encontrada'});if(isNativeSkill(s))return send(403,{error:'As instruções de skills nativas são gerenciadas pelo sistema.'});return send(200,manage.readSkill(s.id));}
@@ -301,7 +301,7 @@ const server=http.createServer(async(req,res)=>{
    if(url.pathname==='/api/feedback/settings')return send(200,feedback.settings(b));
    if(url.pathname==='/api/feedback/decision')return send(200,feedback.decide(b));
    if(url.pathname==='/api/feedback/review')return send(200,feedback.startReview());
-   if(url.pathname==='/api/voice/live/start'){const result=await liveVoice.start(b);const job=running.get(b.agentId);if(job)job.voiceSessionId=result.sessionId;persist();return send(200,result);}
+   if(url.pathname==='/api/voice/live/start'){const abort=new AbortController(),onClose=()=>{if(!res.writableEnded)abort.abort();};res.once('close',onClose);try{const result=await liveVoice.start({...b,signal:abort.signal});if(abort.signal.aborted||res.writableEnded||res.destroyed){await liveVoice.stop(result.sessionId,'disconnected').catch(()=>{});return;}const job=running.get(b.agentId);if(job)job.voiceSessionId=result.sessionId;persist();return send(200,result);}finally{res.off('close',onClose);}}
    if(url.pathname==='/api/voice/live/heartbeat')return send(200,liveVoice.heartbeat(b.sessionId));
    if(url.pathname==='/api/voice/live/stop'){await liveVoice.stop(b.sessionId);return send(200,{ok:true});}
    if(url.pathname==='/api/card-response'){const m=state.messages.find(m=>m.card?.id===b.cardId);if(!m||state.jobs.find(j=>j.id===m.jobId)?.a2a)throw Error('Card não encontrado.');if(m.card.response)return send(200,{ok:true,alreadySubmitted:true});const response=validateCardResponse(m.card,b);const action=m.card.actions.find(a=>a.id===response.actionId);const job=enqueue(m.agentId,'Resposta ao card “'+m.card.title+'”: '+action.label+'\n'+JSON.stringify(response.values,null,2),{conversationId:m.conversationId||m.agentId});m.card.response={...response,at:timestamp(),jobId:job.id};persist();return send(200,{ok:true,jobId:job.id});}
