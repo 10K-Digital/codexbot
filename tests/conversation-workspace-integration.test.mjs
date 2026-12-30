@@ -512,6 +512,8 @@ test('review regressions: secret redaction edge cases, full card export, and sav
           role: 'user',
           text: [
             'postgres://user:p@ss@host/db',
+            'redis://:s3cretpass@host:6379/0',
+            'http://localhost:3000?email=a@b.com',
             '{"password":"p@ss\\"word123456"}',
             'password=abc;defghijkl',
             'DB_PASSWORD=p4ss,w0rd-long-value',
@@ -546,10 +548,13 @@ test('review regressions: secret redaction edge cases, full card export, and sav
       redactSecrets: true,
     });
     assert.doesNotMatch(md.content, /p@ss/);
+    assert.doesNotMatch(md.content, /s3cretpass/);
     assert.doesNotMatch(md.content, /word123456/);
     assert.doesNotMatch(md.content, /defghijkl/);
     assert.doesNotMatch(md.content, /w0rd-long-value/);
     assert.match(md.content, /postgres:\/\/\[REDACTED\]@host\/db/);
+    assert.match(md.content, /redis:\/\/\[REDACTED\]@host:6379\/0/);
+    assert.match(md.content, /http:\/\/localhost:3000\?email=a@b\.com/);
     // M2: >50 table rows, chart points, and form response values preserved
     assert.match(md.content, /Row 75 \| 75/);
     assert.match(md.content, /Trend — Jan: 10, Feb: 25/);

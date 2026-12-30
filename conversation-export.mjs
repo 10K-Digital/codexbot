@@ -18,7 +18,7 @@ const SECRET_PATTERNS = [
   /(?<![A-Za-z0-9_-])(AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])((?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
-  /([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s:@/]{1,128}):([^\s/]+)@/gi,
+  /([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s:@/?#]{0,128}):([^\s/?#]+)@/gi,
   /(#device=)([a-f0-9]{32,})/gi,
   /(equipe_files=)([^;\s]+)/gi,
   // JSON / quoted key-value pairs with double-quoted values (handles escaped quotes in linear time)
