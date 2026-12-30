@@ -1,4 +1,5 @@
 import {translate,resolveLanguage} from './dist/i18n.mjs';
+import {writeJsonAtomic} from './lib.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -39,7 +40,7 @@ export function createPublicAccess({root,bridgePort,bridgeToken,port=bridgePort+
  let config=read().publicAccess||{enabled:false},server=null,child=null,retry=null,status='disabled',revision=0,closed=false,serial=Promise.resolve(),verifying=0;
  const sessions=new Map(),attempts=new Map(),proxies=new Set();let windowStart=Date.now(),windowCount=0;
  const getStatus=()=>({enabled:config.enabled===true,requireTailscalePassword:config.requireTailscalePassword===true,origin:config.origin||'',passwordSet:!!config.passwordHash,tunnelConfigured:!!config.tunnelToken,connectorInstalled:!!cloudflared(),status,port:server?.address()?.port||port,authentication:'password'});
- function save(next){const all=read();all.publicAccess=next;const tmp=file+'.public.tmp';fs.writeFileSync(tmp,JSON.stringify(all,null,2),{mode:0o600});fs.renameSync(tmp,file);config=next;}
+ function save(next){const all=read();all.publicAccess=next;writeJsonAtomic(file,all);config=next;}
  function revoke(){revision++;sessions.clear();for(const p of proxies)p.destroy();proxies.clear();}
  function session(req,origin){const raw=(req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);if(!raw)return null;const key=digest(raw),entry=sessions.get(key);if(!entry||entry.expiresAt<Date.now()||entry.origin!==origin){sessions.delete(key);return null;}return key;}
  function canAttempt(req){

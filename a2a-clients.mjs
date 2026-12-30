@@ -1,10 +1,11 @@
 import {fileURLToPath} from 'node:url';
+import {writeJsonAtomic} from './lib.mjs';
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import {randomBytes,randomUUID,createHash} from 'node:crypto';
 const here=path.dirname(fileURLToPath(import.meta.url)),descriptor=path.join(here,'.private/install.json');
 const installed=fs.existsSync(descriptor)?JSON.parse(fs.readFileSync(descriptor,'utf8')).root:null;
 const args=process.argv.slice(2),root=process.env.EQUIPE_HOME||installed||(fs.existsSync(path.join(here,'.private/catalog.json'))?here:path.join(os.homedir(),'Library/Application Support/Codexbot')),file=path.join(root,'.runtime/a2a-clients.json');
 const store=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{clients:[]};
-const save=()=>{fs.writeFileSync(file+'.tmp',JSON.stringify(store,null,2),{mode:0o600});fs.renameSync(file+'.tmp',file);};
+const save=()=>writeJsonAtomic(file,store);
 if(args[0]==='list')console.log(JSON.stringify(store.clients.map(({hash,...c})=>c),null,2));
 else if(args[0]==='revoke'){const c=store.clients.find(c=>c.id===args[1]);if(!c)throw Error('Cliente não encontrado.');c.revoked=true;save();console.log('Credencial revogada.');}
 else if(args[0]==='create'){

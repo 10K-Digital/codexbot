@@ -164,11 +164,12 @@ test('management: readSkill hides filesystem paths and deleteSkill rolls back on
   // migrateImportedSkills skips skills with missing files instead of aborting boot
   assert.equal(mgmt.migrateImportedSkills(), 0);
 
-  // Make .private/catalog.json.tmp a directory so save() fails deterministically
-  fs.mkdirSync(path.join(root, '.private/catalog.json.tmp'));
+  // Make .private/catalog.json a directory so save() fails deterministically
+  fs.mkdirSync(path.join(root, '.private/catalog.json'));
   assert.throws(() => mgmt.deleteSkill({id: 'ghost'}));
   assert.equal(catalog.skills.length, 1);
   assert.deepEqual(catalog.agents[0].skills, ['ghost']);
+  assert.deepEqual(fs.readdirSync(path.join(root, '.private')).filter(n => n.endsWith('.tmp')), []);
  } finally {
   fs.rmSync(root, {recursive: true, force: true});
  }
