@@ -49,3 +49,24 @@ test('live voice releases active slot even when finish throws',async()=>{
  const s2=await live.start({agentId:'gm',sdp:'v=0 offer'});
  await live.stop(s2.sessionId);
 });
+
+test('live voice cancels pending start immediately on abort signal and preserves closed reason before sdp',async()=>{
+ const ended=[];
+ const live=createLiveVoice({
+  rpc:async()=>{},
+  begin:async()=>({id:'job',threadId:'thread'}),
+  finish:async(job,reason)=>ended.push(reason),
+  transcript:()=>{}
+ });
+ const ac=new AbortController();
+ const pending=live.start({agentId:'gm',sdp:'v=0 offer',signal:ac.signal});
+ await new Promise(r=>setImmediate(r));
+ ac.abort();
+ await assert.rejects(pending,/encerrada/);
+ assert.deepEqual(ended,['disconnected']);
+ const pending2=live.start({agentId:'gm',sdp:'v=0 offer'});
+ await new Promise(r=>setImmediate(r));
+ live.event({method:'thread/realtime/closed',params:{threadId:'thread'}});
+ await assert.rejects(pending2,/encerrada/);
+ assert.deepEqual(ended,['disconnected','closed']);
+});
