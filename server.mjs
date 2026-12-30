@@ -289,7 +289,7 @@ const server=http.createServer(async(req,res)=>{
    if(req.method==='GET'&&url.pathname==='/api/state'){if(!remoteOK)res.setHeader('Set-Cookie',`equipe_files=${TOKEN}; HttpOnly; SameSite=Strict; Path=/api/files; Max-Age=3600`);return send(200,snapshot());}
    if(req.method==='POST'&&url.pathname==='/api/file-preview'){const b=await body(req),m=state.messages.find(m=>m.id===b.messageId);if(!m||!byAgent.has(m.agentId)||state.jobs.find(j=>j.id===m.jobId)?.a2a)throw Error('Mensagem não encontrada.');return send(200,await previewMessageFile({message:m,target:b.target,workspace:workspace({agentId:m.agentId,conversationId:m.conversationId})}));}
    if(req.method==='GET'&&url.pathname==='/api/messages'){const id=url.searchParams.get('conversationId');if(!byAgent.has(id)&&!messageThreads.get(id)&&!state.channels.some(c=>'channel:'+c.id===id))throw Error('Conversa desconhecida.');let list=state.messages.filter(m=>(m.conversationId||m.agentId)===id&&!state.jobs.find(j=>j.id===m.jobId)?.a2a);const before=url.searchParams.get('before');if(before){const i=list.findIndex(m=>m.id===before);if(i<0)throw Error('Cursor inválido.');list=list.slice(0,i);}return send(200,{messages:list.slice(-50),hasMore:list.length>50});}
-   if(req.method==='GET'&&url.pathname==='/api/feedback')return send(200,feedback.publicState());
+   if(req.method==='GET'&&url.pathname==='/api/feedback')return send(200,feedback.centerState());
    if(req.method==='GET'&&url.pathname==='/api/feedback/suggestion')return send(200,feedback.detail(url.searchParams.get('id')));
    if(req.method==='GET'&&url.pathname==='/api/voice/status')return send(200,voice.status());
    if(req.method==='POST'&&url.pathname==='/api/voice/transcribe')return send(200,await voice.transcribe(req,url.searchParams.get('lang')));
@@ -298,6 +298,11 @@ const server=http.createServer(async(req,res)=>{
    if(req.method==='GET'&&url.pathname==='/api/skill'){const s=catalog.skills.find(s=>s.id===url.searchParams.get('id'));if(!s)return send(404,{error:'Skill não encontrada'});if(isNativeSkill(s))return send(403,{error:'As instruções de skills nativas são gerenciadas pelo sistema.'});return send(200,manage.readSkill(s.id));}
    if(req.method!=='POST')return send(405,{error:'Método não permitido'});const b=await body(req);
    if(url.pathname==='/api/feedback/rate')return send(200,feedback.rate(b));
+   if(url.pathname==='/api/feedback/preview')return send(200,feedback.previewContext(b));
+   if(url.pathname==='/api/feedback/create')return send(200,feedback.create(b));
+   if(url.pathname==='/api/feedback/update')return send(200,feedback.update(b));
+   if(url.pathname==='/api/feedback/group')return send(200,feedback.groupAction(b));
+   if(url.pathname==='/api/feedback/export')return send(200,feedback.exportSummary(b));
    if(url.pathname==='/api/feedback/settings')return send(200,feedback.settings(b));
    if(url.pathname==='/api/feedback/decision')return send(200,feedback.decide(b));
    if(url.pathname==='/api/feedback/review')return send(200,feedback.startReview());
